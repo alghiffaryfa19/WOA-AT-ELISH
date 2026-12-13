@@ -1348,7 +1348,11 @@ tu_knl_wddm_load(struct tu_instance *instance)
    device->sync_types[2] = NULL;
 
    /* The KMD's aperture segment is 512 MB; leave room for dxgkrnl's own needs. */
-   device->heap.size = 448ull * 1024 * 1024;
+   /* elish V3: turnip's own budget was the limit, not the KMD: Wallpaper Engine (4K video:
+    * 33 MB RGBA + 12 MB NV12 textures, shared ones counted once per import) got "out of heap"
+    * from turnip with no CreateAllocation2 failure.  The KMD's CreateAllocation2 is the real
+    * arbiter (and logs), so turnip only keeps a loose 1 GB guard.  ELISH_TU_HEAP_MB overrides. */
+   device->heap.size = (uint64_t)debug_get_num_option("ELISH_TU_HEAP_MB", 1024) * 1024 * 1024;
    device->heap.used = 0u;
    device->heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
 

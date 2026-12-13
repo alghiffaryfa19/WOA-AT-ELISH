@@ -500,6 +500,18 @@ ElishKmdEscape(void *data, unsigned size)
 }
 
 static unsigned long numAdapters = 0;
+/* elish WE1 (2026-12-08): Wallpaper Engine (x64) + Media Foundation closed two adapters on two threads at once;
+ * both ran zink_destroy_screen -> util_queue_finish together and a zink queue worker crashed (c0000005 in
+ * ntdll, util_barrier_wait).  Screen creation and destruction are now serialized. */
+static SRWLOCK g_elish_screen_lock = SRWLOCK_INIT;
+/* elish WE2 (2026-12-08): the lock was not enough - one zink_destroy_screen alone still crashed a zink queue
+ * worker inside wallpaper64.exe (x64, emulated).  The x64 UMD never destroys a zink screen: CloseAdapter parks
+ * it for the next OpenAdapter (like dwm, D1b-3d); a second parked screen is leaked. */
+#if defined(__x86_64__) || defined(_M_X64)
+#define ELISH_KEEP_SCREENS 1
+#else
+#define ELISH_KEEP_SCREENS g_elish_trace
+#endif
 struct pipe_screen *volatile g_kept_screen;   /* elish D1b-3d (D1b-3i: also borrowed by the GPU probe) */
 #if 0
 static unsigned long memdbg_no = 0;
@@ -619,10 +631,16 @@ OpenAdapterCommon(__inout D3D10DDIARG_OPENADAPTER *pOpenData)   // IN
       return E_OUTOFMEMORY;
    }
 
+   /* elish V8: a DComp bridge device (Bridge.cpp) shares the app device's screen, so the app's present
+    * can blit straight into the bridge swap chain's buffer */
+   pAdaptor->screen = (struct pipe_screen *)ElishBridgeOpenScreen();
+   if (pAdaptor->screen) {
+      pAdaptor->bridge = true;
+      DebugPrintf("elishumd: V8: OpenAdapter for a bridge device borrows screen %p\n", (void *)pAdaptor->screen);
+   }
    /* elish D1b-3d: allow-listed (system) processes reuse one screen; see CloseAdapter */
-   pAdaptor->screen = g_elish_trace ?
-      (struct pipe_screen *)InterlockedExchangePointer((PVOID volatile *)&g_kept_screen, NULL) : NULL;
-   if (pAdaptor->screen)
+   else if ((pAdaptor->screen = ELISH_KEEP_SCREENS ?
+      (struct pipe_screen *)InterlockedExchangePointer((PVOID volatile *)&g_kept_screen, NULL) : NULL))
       DebugPrintf("elishumd: OpenAdapter reuses the kept screen %p\n", (void *)pAdaptor->screen);
    else {
       /* elish D1b-6h (A/B on the GPU drawing side): turnip's safest mode for the desktop - no GMEM
@@ -659,13 +677,15 @@ OpenAdapterCommon(__inout D3D10DDIARG_OPENADAPTER *pOpenData)   // IN
             ElishKmdLog("D1b-6y: zink reordering left on (ELISH_REORDER or ZINK_DEBUG set)");
          }
       }
+      AcquireSRWLockExclusive(&g_elish_screen_lock);
       pAdaptor->screen = d3d10_create_screen();
+      ReleaseSRWLockExclusive(&g_elish_screen_lock);
       ElishKmdLog("D1b-6y: zink_debug 0x%x (noreorder bit 0x40 %s)", (unsigned)zink_debug,
                   (zink_debug & 0x40) ? "SET" : "not set");
    }
    /* elish D1b-3i: allow-listed processes get the CPU renderer until the Adreno really renders.
     * ELISH_FORCE_SOFT=1 (host bed) forces the fallback. */
-   if (g_elish_trace && pAdaptor->screen && !g_elish_gpu_alive) {
+   if (g_elish_trace && pAdaptor->screen && !pAdaptor->bridge && !g_elish_gpu_alive) {
       char fs[4];
       bool force = GetEnvironmentVariableA("ELISH_FORCE_SOFT", fs, sizeof fs) != 0;
       if (force || !ElishProbeGpu(pAdaptor->screen)) {
@@ -944,14 +964,22 @@ CloseAdapter(D3D10DDI_HADAPTER hAdapter)  // IN
     * loader inside dwm.exe (ACG, strict mitigations) aborts.  Allow-listed system processes keep the
     * screen and the next OpenAdapter reuses it; other processes destroy it as before, logged around
     * the call so a crash there shows up. */
-   if (ElishScreenIsSoft(screen)) {
+   if (pAdapter->bridge) {
+      DebugPrintf("elishumd: V8: CloseAdapter of a bridge device leaves the borrowed screen %p\n", (void *)screen);
+   } else if (ElishScreenIsSoft(screen)) {
       DebugPrintf("elishumd: CloseAdapter keeps the CPU renderer screen %p\n", (void *)screen);
-   } else if (g_elish_trace &&
+   } else if (ELISH_KEEP_SCREENS &&
        InterlockedCompareExchangePointer((PVOID volatile *)&g_kept_screen, screen, NULL) == NULL) {
       DebugPrintf("elishumd: CloseAdapter keeps screen %p for reuse\n", (void *)screen);
+#if defined(__x86_64__) || defined(_M_X64)
+   } else if (1) {
+      DebugPrintf("elishumd: CloseAdapter leaks screen %p (x64: never destroyed, WE2)\n", (void *)screen);
+#endif
    } else {
       DebugPrintf("elishumd: CloseAdapter destroying screen %p\n", (void *)screen);
+      AcquireSRWLockExclusive(&g_elish_screen_lock);
       screen->destroy(screen);
+      ReleaseSRWLockExclusive(&g_elish_screen_lock);
       DebugPrintf("elishumd: CloseAdapter screen destroyed\n");
    }
    free(pAdapter);

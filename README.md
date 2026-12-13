@@ -7,6 +7,28 @@
 
 问题清单（已修好的和没解决的）见 [BUGS.md](BUGS.md)。
 
+## 2026-12-13 更新：Windows 11 26300 + lgs3137 的 UEFI
+
+现在的组合是：Windows 11 26300.9457，用 [lgs3137/windows_oem_xiaomi_elish](https://github.com/lgs3137/windows_oem_xiaomi_elish) 的 UEFI 和驱动仓库，再加上我们的 GPU 栈。
+
+在这个组合上，桌面由我们的驱动显示、用 GPU 渲染。刷新率设为 120Hz，有画面变化时 DWM 能跑到 100–120 fps。
+
+为此修了下面几个问题：
+
+| 问题 | 原因 | 修复 |
+|---|---|---|
+| GPU 接管显示后 DWM 反复崩溃（`0xc00000fd`） | 26100 起，DWM 线程的栈变小了，而用户态驱动里有 4 个函数一进来就在栈上要 70–107 KB：<br>• `zink_create_vertex_state`（整个 `zink_context`）<br>• `Shader_tgsi_translate_ex`（`Shader_xlate`）<br>• `zink_descriptor_program_init`（bindings / entries 数组）<br>• turnip 的 `try_move_postdominator`（`loads[]`），会被内联进 `nir_opt_varyings` | 这几块都改成在堆上分配，函数主体不变（见 `gpu-mesa/`）。现在最大的栈帧约 15 KB |
+| GPU 显示时有两个显示器 | `ROOT\BasicDisplay` 也在显示 | `elish-gpu.ps1 display-on` 同时把 BasicDisplay 的 Start 设为 4 |
+| 桌面卡、帧率乱跳 | 朋友的 UEFI 把 CPU 大核留在最低频（gold 710 / prime 844 MHz），内存带宽也没有投票 | 用 `elish-clk/`（elishclk.sys）：<br>• 从显示 RSC 给 DDR 投票（DdrVote 2 = 最高档）<br>• 把 EPSS 调到最高档（ClkCpu 1，prime 3187 MHz） |
+| 帧率封顶在约 60 | 每次 present 都要等 GPU 把整帧画完再翻页，CPU 和 GPU 串行 | F1 异步翻页（`DxgiFns.cpp`）：<br>• fence 交给后台线程，由它等 GPU 完成后再翻页<br>• 下一帧开始前先确认上一帧的翻页已经生效 |
+
+一键刷机脚本在 `flashpack-26300/`（电脑端运行，需要平板安卓已 root）：
+- 检查 Win11 ARM64 镜像，以及安卓的 `/dev/block/by-name/win`、`esp`；
+- 平板切成 USB 大容量存储，DISM 写入 Win11，注入驱动，bcdboot 写启动文件；
+- 首次登录时，install-all 装完驱动后运行 `elish-post.ps1`，打开 elishclk、GPU 显示 120Hz，并放好横屏工具。
+
+打包用的驱动二进制、固件和 lgs3137 的仓库**不在这里**：打包时把 `elish-post.ps1` 放进他仓库的 `Install\`，并在 `install-all.ps1` 末尾调用它。
+
 ## 各部分现状（2026-12-06）
 
 | 部分 | 状态 | 源码 |
@@ -44,9 +66,11 @@
 | `uefi/edk2-msm/` | 我们在 edk2-msm 源码树里加的文件，全部以 `Elish*` 开头：<br>• `ElishUsbImages.h`：fastboot 扩展命令，如 boot-esp / stage / ramdisk / get_staged / sosi / arg<br>• `ElishPcie.h`：PCIe0 和 SMMU 初始化<br>• `ElishBtUart.h`、`ElishNt36Spi.h`、`ElishPmic.h` 等探测代码<br>• 另有 `elish.dsc` / `elish.fdf.inc` |
 | `uefi/gpuv13/` | gpuv13 的 `ElishUsbImages.h` 和生成它的脚本：自己解析 SMEM，填入 SOSI，并加了 pick / put-pe / boot-pe |
 | `pep/` | 自己写的 PEP `qcpep8250.sys`（KMDF），绑定 `ACPI\QCOM2519`，包含 GMU 启动、HFI、CP 启动、GPU SMMU |
-| `gpu-kmd/` | WDDM 内核驱动 `elishrgpu.sys` 的源码和 INF |
+| `gpu-kmd/` | WDDM 内核驱动 `elishrgpu.sys` 的完整源码（显示、渲染、GMU / CP / SMMU 启动）和 INF。固件从 `System32\drivers\elish-gpu\` 读取 |
 | `gpu-mesa/` | 改过的 Mesa 26.2.7 文件（MIT，路径和上游一致）、ARM64X 转发 DLL、编译配置 |
 | `gpu-flash-package/` | 单独的 GPU 驱动刷入包（用朋友的 UEFI），说明见该目录 |
+| `flashpack-26300/` | 26300 一键刷机脚本（电脑端 + 已 root 的安卓 + U 盘模式）、`elish-post.ps1`、横屏工具 `rot/` |
+| `elish-clk/` | `elishclk.sys`：DDR 投票（显示 RSC 的 TCS）和 CPU EPSS 调频 |
 | `touch/` | NT36523 触控驱动，基于 MIT 许可的开源触控驱动修改 |
 | `bluetooth/` | `elishbt.sys`：QCA6390 的 UART HCI 传输驱动 |
 | `backlight/` | `elishbl.sys` 和 `brightness.c`（亮度滑块） |
@@ -73,6 +97,7 @@
 |---|---|
 | [Renegade Project / edk2-msm](https://github.com/edk2-porting/edk2-msm) | UEFI 的基础源码树（BSD-2-Clause） |
 | 朋友的 elish UEFI（v182 / v183） | GPU 刷入包用的 fgpu UEFI：内存识别、ESP 查找、USB 修复 |
+| [lgs3137/windows_oem_xiaomi_elish](https://github.com/lgs3137/windows_oem_xiaomi_elish) | 26300 方案的 UEFI（Mu-Silicium）、驱动仓库和 install-all |
 | [Mesa](https://gitlab.freedesktop.org/mesa/mesa)（freedreno / turnip、zink、d3d10umd） | GPU 用户态驱动和 Vulkan 驱动的基础（MIT） |
 | Gustave Monce、[theR4K/SynapticsTouch](https://github.com/theR4K/SynapticsTouch)、Bingxing Wang | 触控驱动的基础（MIT） |
 | [DXVK](https://github.com/doitsujin/dxvk) | D3D8–11 转 Vulkan（zlib） |

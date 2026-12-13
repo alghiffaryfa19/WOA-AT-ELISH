@@ -29,9 +29,21 @@ $clArgs = @('/nologo', '/c', '/kernel', '/Zi', '/W4', '/WX', '/O2', '/Oy-', '/GS
     '/wd4146', '/wd4214', '/wd4201', '/wd4324', '/FS', "/Fd$Out\elishgpu.pdb") +
     ($defs | ForEach-Object { "/D$_" }) + ($inc | ForEach-Object { "/I$_" })
 
-$obj = "$Out\obj\elishgpu.obj"
-& "$bin\cl.exe" @clArgs "/Fo$obj" "$PSScriptRoot\src\elishgpu.c"
+$obj = @("$Out\obj\elishgpu.obj")
+& "$bin\cl.exe" @clArgs "/Fo$($obj[0])" "$PSScriptRoot\src\elishgpu.c"
 if ($LASTEXITCODE -ne 0) { throw 'cl failed' }
+# B1: the GPU bring-up modules from the PEP (src-f525u3) + gpu_boot.c; /wd4996 as the PEP build
+# (ExAllocatePoolWithTag in the PEP files).
+foreach ($src in @('gpu_boot.c', 'gmu_fw.c', 'gmu_boot.c', 'gmu_hfi.c', 'gpu_smmu.c', 'gmu_run.c', 'gpu_cp.c')) {
+    $o1 = "$Out\obj\" + [IO.Path]::GetFileNameWithoutExtension($src) + '.obj'
+    & "$bin\cl.exe" @clArgs '/wd4996' '/wd4068' "/Fo$o1" "$PSScriptRoot\src\$src"
+    if ($LASTEXITCODE -ne 0) { throw "cl failed on $src" }
+    $obj += $o1
+}
+$smcObj = "$Out\obj\smc.obj"
+& "$bin\armasm64.exe" -nologo "$PSScriptRoot\src\smc.asm" -o $smcObj
+if ($LASTEXITCODE -ne 0) { throw 'armasm64 failed on smc.asm' }
+$obj += $smcObj
 
 $lib = "$wdk\Lib\$kit\km\arm64"
 & "$bin\link.exe" /nologo /DRIVER /SUBSYSTEM:NATIVE,10.00 /ENTRY:DriverEntry /MACHINE:ARM64 `
@@ -39,7 +51,7 @@ $lib = "$wdk\Lib\$kit\km\arm64"
     /MERGE:_TEXT=.text /MERGE:_PAGE=PAGE /SECTION:INIT,d `
     /IGNORE:4198,4010,4037,4039,4065,4070,4078,4087,4089,4221,4108,4088,4218,4235 `
     "/LIBPATH:$lib" "/OUT:$pkg\elishrgpu.sys" "/PDB:$Out\elishgpu.pdb" `
-    BufferOverflowFastFailK.lib ntoskrnl.lib hal.lib displib.lib ntstrsafe.lib libcntpr.lib $obj
+    BufferOverflowFastFailK.lib ntoskrnl.lib hal.lib displib.lib ntstrsafe.lib libcntpr.lib @obj
 if ($LASTEXITCODE -ne 0) { throw 'link failed' }
 
 $pfx = "$PSScriptRoot\..\touch-driver\cert\elish-test.pfx"

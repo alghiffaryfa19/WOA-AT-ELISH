@@ -4,6 +4,30 @@
 
 ---
 
+## 2026-12-13：Windows 11 26300 + lgs3137 的 UEFI
+
+已修好：
+1. **GPU 显示开启后 DWM 不断崩溃（0xc00000fd，`__chkstk`）**
+   - 原因：26100 及以后的系统里，DWM 线程的栈变小了，而 zink / d3d10umd / turnip 中有 4 个函数要用 70–107 KB 的栈。
+   - 修复：这些大块都改到堆上分配。
+2. **两个显示器**：BasicDisplay 和我们的 KMD 同时在显示。现在开启 GPU 显示时一起把 BasicDisplay 禁用（Start=4）。
+3. **桌面卡顿，帧率在 10–58 之间乱跳**
+   - 原因：这个 UEFI 不会把 CPU 拉到高频，gold 停在 710 MHz、prime 停在 844 MHz；DDR 也没有带宽投票。
+   - 修复：elishclk 投票 DDR 最高档，并把 EPSS 调到最高档。
+4. **帧率封顶在约 60**
+   - 原因：每次 present 都同步等 GPU 画完。
+   - 修复：F1 异步翻页，由后台线程等 fence 完成后再翻页。
+5. **KMD 读取 dxgkrnl 私有结构的风险**
+   - 去掉了 isr-sync / start 日志中对 FDO 私有偏移的读取。
+   - 固件路径改成 `System32\drivers\elish-gpu\`。
+
+还没解决：
+1. 「设置 → 显示方向」里没有横屏选项。驱动已经报了 0/90/180/270，开机时也用 270° 提交过。目前用 `flashpack-26300/rot/` 里的 ChangeDisplaySettingsEx 临时切换（不保存，重启后恢复竖屏）。
+2. DDR 投票开机约 3 分钟后从 2 档掉回 1 档，注册表没有变化，原因还在查。
+3. 平板上的 Windows 重启后会回到安卓，每次都要在电脑上 `fastboot boot` 一次 UEFI。
+
+---
+
 ## 一、已修好的问题
 
 ### 启动 / UEFI

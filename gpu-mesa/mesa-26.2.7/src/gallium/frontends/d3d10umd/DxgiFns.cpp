@@ -44,6 +44,10 @@
 #include "util/u_inlines.h"   /* elish D1b-5: pipe_resource_reference */
 #include "util/os_time.h"     /* elish D1b-5b: OS_TIMEOUT_INFINITE */
 #include "frontend/winsys_handle.h"   /* elish D1b-6b: buffer 1 import */
+#include "cso_cache/cso_context.h"    /* elish R2: rotated presents */
+#include "util/u_simple_shaders.h"
+#include "util/u_draw_quad.h"
+#include "util/u_sampler.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -116,13 +120,71 @@ ElishFbLog(const char *fmt, ...)
    ElishTraceLine(l);
 }
 
+/*
+ * elish R2 (2026-12-06, landscape on the GPU): the KMD (build 0x0408) offers rotated VidPN paths; with a
+ * 90 / 270 degree path DWM's frames are 2560x1600 while the panel scans 1600x2560.  pipe->blit cannot
+ * rotate, so a rotated present is a draw on a context of our own (same screen, own state - the D3D
+ * context's state is never touched): a full-screen quad whose texel-fetch coordinates are rotated,
+ * written straight into the framebuffer texture.  The rotation comes from the KMD (escape "EROT").
+ * Any failure = the CPU escape present, which the KMD rotates itself.  Off with ELISH_NO_GPUROT.
+ * Values are D3DKMDT_VPPR_*: 1 identity, 2 = 90, 3 = 180, 4 = 270 degrees clockwise.
+ */
+#define ELISH_ESCAPE_ROT_MAGIC 0x544F5245u   /* "EROT", elish_abi.h */
+struct elish_escape_rot {
+   unsigned int magic, version, rotation, reserved;
+};
+static unsigned g_path_rot = 1;        /* committed path rotation (KMD) */
+static unsigned g_rot_eff = 1;    /* rotation to apply to the frame being presented */
+static int g_rot_state;           /* GPU rotation: 0 untried, 1 ready, -1 failed / off */
+
+static inline bool
+ElishRotSwaps(unsigned r)
+{
+   return r == 2 || r == 4;
+}
+
+/* once per present: the committed rotation and what it means for this frame */
+static void
+ElishRotUpdate(struct pipe_resource *res)
+{
+   static int off = -1;
+   if (off < 0) {
+      char v[4];
+      off = GetEnvironmentVariableA("ELISH_NO_GPUROT", v, sizeof v) ? 1 : 0;
+      if (off)
+         g_rot_state = -1;
+   }
+   struct elish_escape_rot q;
+   memset(&q, 0, sizeof q);
+   q.magic = ELISH_ESCAPE_ROT_MAGIC;
+   unsigned r = 1;
+   if (ElishKmdEscape(&q, sizeof q) == 0 && q.version == 1 && q.rotation >= 2 && q.rotation <= 4)
+      r = q.rotation;
+   if (r != g_path_rot)
+      ElishFbLog("elishumd: rotation %u -> %u (frame %ux%u)", g_path_rot, r, res->width0, res->height0);
+   g_path_rot = r;
+   g_rot_eff = r;                 /* ElishFbFits corrects it for pre-rotated frames */
+}
+
+/* the frame fits the framebuffer as it is, or rotated on the GPU */
+static inline bool
+ElishFbFits(struct pipe_resource *src)
+{
+   if (src->width0 == g_fbw && src->height0 == g_fbh) {
+      /* R7: a portrait frame is always pre-rotated by dwm (NONPREROTATED primaries are refused) */
+      g_rot_eff = 1;
+      return g_rot_eff == 1 || g_rot_state >= 0;
+   }
+   return ElishRotSwaps(g_rot_eff) && g_rot_state >= 0 && src->width0 == g_fbh && src->height0 == g_fbw;
+}
+
 static bool
 ElishFbTexReady(struct pipe_screen *screen, struct pipe_resource *src)
 {
    if (g_fbtex_state < 0)
       return false;
    if (g_fbtex_state > 0)
-      return screen == g_fbscreen && src->width0 == g_fbw && src->height0 == g_fbh &&
+      return screen == g_fbscreen && ElishFbFits(src) &&
              src->target == PIPE_TEXTURE_2D && src->nr_samples <= 1;
    if (ElishScreenIsSoft(screen))
       return false;              /* softpipe: not marked, the GPU device comes later */
@@ -207,6 +269,173 @@ ElishLinearFormat(enum pipe_format f)
    case PIPE_FORMAT_B8G8R8X8_SRGB: return PIPE_FORMAT_B8G8R8X8_UNORM;
    default: return f;
    }
+}
+
+/* elish R2: the rotation context (see ElishRotUpdate) */
+static struct pipe_context *g_rpipe;
+static struct cso_context *g_rcso;
+static void *g_rvs, *g_rfs;
+static unsigned g_rot_frames;
+static double g_rot_ms;
+
+static bool
+ElishRotInit(struct pipe_screen *screen)
+{
+   g_rpipe = screen->context_create(screen, NULL, 0);
+   if (!g_rpipe) {
+      ElishFbLog("elishumd: gpurot: context_create failed - CPU rotation");
+      return false;
+   }
+   g_rcso = cso_create_context(g_rpipe, 0);
+   const enum tgsi_semantic names[2] = { TGSI_SEMANTIC_POSITION, TGSI_SEMANTIC_GENERIC };
+   const unsigned idx[2] = { 0, 0 };
+   g_rvs = util_make_vertex_passthrough_shader(g_rpipe, 2, names, idx, false);
+   /* texel fetch (TXF) of the interpolated texcoord: exact pixels, no filtering */
+   g_rfs = util_make_fragment_tex_shader(g_rpipe, TGSI_TEXTURE_2D, TGSI_RETURN_TYPE_FLOAT,
+                                         TGSI_RETURN_TYPE_FLOAT, true, false);
+   if (!g_rcso || !g_rvs || !g_rfs) {
+      ElishFbLog("elishumd: gpurot: setup failed (cso %p vs %p fs %p) - CPU rotation",
+                 (void *)g_rcso, g_rvs, g_rfs);
+      return false;
+   }
+   ElishFbLog("elishumd: gpurot: READY - rotated presents are GPU draws");
+   return true;
+}
+
+/*
+ * The whole frame `res` (desktop orientation) -> `dst` (a framebuffer texture, panel orientation),
+ * rotated by g_rot_eff, on the rotation context.  Waits for the caller's rendering first and for the
+ * draw at the end (the caller flips / returns right after).  false = not drawn (g_rot_state is -1 then).
+ */
+static bool
+ElishRotDraw(struct pipe_context *pipe, struct pipe_resource *res, struct pipe_resource *dst)
+{
+   struct pipe_screen *screen = pipe->screen;
+   if (g_rot_state == 0)
+      g_rot_state = ElishRotInit(screen) ? 1 : -1;
+   if (g_rot_state < 0)
+      return false;
+   const double t0 = ElishNowMs();
+   /* 1. DWM's frame must be finished: the rotation context does not see the D3D context's work */
+   struct pipe_fence_handle *fence = NULL;
+   pipe->flush(pipe, &fence, 0);
+   if (fence) {
+      screen->fence_finish(screen, NULL, fence, OS_TIMEOUT_INFINITE);
+      screen->fence_reference(screen, &fence, NULL);
+   }
+   struct pipe_context *p = g_rpipe;
+   struct pipe_sampler_view tmpl;
+   u_sampler_view_default_template(&tmpl, res, ElishLinearFormat(res->format));
+   struct pipe_sampler_view *view = p->create_sampler_view(p, res, &tmpl);
+   if (!view) {
+      ElishFbLog("elishumd: gpurot: no sampler view of the frame (format %d) - CPU rotation", (int)res->format);
+      g_rot_state = -1;
+      return false;
+   }
+   /* 2. state (everything this context ever uses is set here) */
+   struct pipe_blend_state blend;
+   memset(&blend, 0, sizeof blend);
+   blend.rt[0].colormask = PIPE_MASK_RGBA;
+   cso_set_blend(g_rcso, &blend);
+   struct pipe_depth_stencil_alpha_state dsa;
+   memset(&dsa, 0, sizeof dsa);
+   cso_set_depth_stencil_alpha(g_rcso, &dsa);
+   struct pipe_rasterizer_state rs;
+   memset(&rs, 0, sizeof rs);
+   rs.half_pixel_center = 1;
+   rs.bottom_edge_rule = 1;
+   rs.depth_clip_near = 1;
+   rs.depth_clip_far = 1;
+   rs.cull_face = PIPE_FACE_NONE;
+   cso_set_rasterizer(g_rcso, &rs);
+   cso_set_sample_mask(g_rcso, ~0u);     /* R3: a fresh context may start with mask 0 = nothing drawn */
+   cso_set_min_samples(g_rcso, 1);
+   struct pipe_sampler_state ss;
+   memset(&ss, 0, sizeof ss);
+   ss.wrap_s = ss.wrap_t = ss.wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+   ss.min_img_filter = ss.mag_img_filter = PIPE_TEX_FILTER_NEAREST;
+   ss.min_mip_filter = PIPE_TEX_MIPFILTER_NONE;
+   const struct pipe_sampler_state *sp = &ss;
+   cso_set_samplers(g_rcso, MESA_SHADER_FRAGMENT, 1, &sp);
+   p->set_sampler_views(p, MESA_SHADER_FRAGMENT, 0, 1, 0, &view);
+   struct pipe_framebuffer_state fb;
+   memset(&fb, 0, sizeof fb);
+   fb.width = g_fbw;
+   fb.height = g_fbh;
+   fb.nr_cbufs = 1;
+   fb.cbufs[0].texture = dst;
+   fb.cbufs[0].format = dst->format;
+   cso_set_framebuffer(g_rcso, &fb);
+   cso_set_viewport_dims(g_rcso, (float)g_fbw, (float)g_fbh, false);
+   cso_set_vertex_shader_handle(g_rcso, g_rvs);
+   cso_set_fragment_shader_handle(g_rcso, g_rfs);
+   /* 3. the quad: panel corners TL, TR, BL, BR (NDC y -1 = framebuffer row 0) and the desktop texel
+    * shown there.  Panel W x H = g_fbw x g_fbh; texcoords in texels (the FS truncates and fetches). */
+   const float W = (float)g_fbw, H = (float)g_fbh;
+   float tc[4][2];
+   switch (g_rot_eff) {
+   case 2:   /* 90 cw: panel (X, Y) shows desktop (Y, W - X) */
+      tc[0][0] = 0; tc[0][1] = W;  tc[1][0] = 0; tc[1][1] = 0;
+      tc[2][0] = H; tc[2][1] = W;  tc[3][0] = H; tc[3][1] = 0;
+      break;
+   case 3:   /* 180: desktop (W - X, H - Y) */
+      tc[0][0] = W; tc[0][1] = H;  tc[1][0] = 0; tc[1][1] = H;
+      tc[2][0] = W; tc[2][1] = 0;  tc[3][0] = 0; tc[3][1] = 0;
+      break;
+   case 4:   /* 270 cw: desktop (H - Y, X) */
+      tc[0][0] = H; tc[0][1] = 0;  tc[1][0] = H; tc[1][1] = W;
+      tc[2][0] = 0; tc[2][1] = 0;  tc[3][0] = 0; tc[3][1] = W;
+      break;
+   default:
+      tc[0][0] = 0; tc[0][1] = 0;  tc[1][0] = W; tc[1][1] = 0;
+      tc[2][0] = 0; tc[2][1] = H;  tc[3][0] = W; tc[3][1] = H;
+      break;
+   }
+   static const float pos[4][2] = { { -1, -1 }, { 1, -1 }, { -1, 1 }, { 1, 1 } };
+   float v[4][2][4];
+   for (unsigned i = 0; i < 4; i++) {
+      v[i][0][0] = pos[i][0]; v[i][0][1] = pos[i][1]; v[i][0][2] = 0; v[i][0][3] = 1;
+      v[i][1][0] = tc[i][0];  v[i][1][1] = tc[i][1];  v[i][1][2] = 0; v[i][1][3] = 0;
+   }
+   struct cso_velems_state ve;
+   memset(&ve, 0, sizeof ve);
+   ve.count = 2;
+   for (unsigned i = 0; i < 2; i++) {
+      ve.velems[i].src_offset = (uint16_t)(i * 4 * sizeof(float));
+      ve.velems[i].vertex_buffer_index = 0;
+      ve.velems[i].src_format = PIPE_FORMAT_R32G32B32A32_FLOAT;
+      ve.velems[i].src_stride = 2 * 4 * sizeof(float);
+   }
+   util_draw_user_vertices(g_rcso, &ve, v, MESA_PRIM_TRIANGLE_STRIP, 4);
+   /* 4. done on the GPU before the flip; drop the frame's view.  R3: the user saw the screen freeze
+    * with R2 (180 degrees): a draw that does not finish in 250 ms, a slow one (> 40 ms on 5 frames)
+    * or a missing fence turns the GPU rotation off for this process (the KMD rotates on the CPU). */
+   const double t1 = ElishNowMs();
+   bool ok = false;
+   p->flush(p, &fence, 0);
+   if (fence) {
+      ok = screen->fence_finish(screen, NULL, fence, 250000000ull /* ns */);
+      screen->fence_reference(screen, &fence, NULL);
+   }
+   p->set_sampler_views(p, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL);
+   p->sampler_view_release(p, view);
+   const double t2 = ElishNowMs();
+   static unsigned slow;
+   if (t2 - t1 > 40.0)
+      slow++;
+   if (!ok || slow >= 5) {
+      ElishFbLog("elishumd: gpurot: draw %s (fence %s, draw %.1f ms, wait for DWM %.1f ms, slow frames %u) - CPU rotation from now on",
+                 ok ? "too slow" : "did not finish", ok ? "ok" : "timeout/none", t2 - t1, t1 - t0, slow);
+      g_rot_state = -1;
+      return false;
+   }
+   g_rot_frames++;
+   g_rot_ms += t2 - t0;
+   if (g_rot_frames <= 10 || g_rot_frames % 600 == 0) {
+      ElishFbLog("elishumd: gpurot: frame %u rotation %u %ux%u -> %ux%u, avg %.2f ms",
+                 g_rot_frames, g_rot_eff, res->width0, res->height0, g_fbw, g_fbh, g_rot_ms / g_rot_frames);
+   }
+   return true;
 }
 
 /* D1b-5b diagnostics: after a GPU present, wait for the GPU, map the presented buffer and let the KMD
@@ -417,6 +646,10 @@ static void ElishFbBlitNow(struct pipe_context *pipe, struct pipe_resource *res,
 static void
 ElishFbBlit(struct pipe_context *pipe, struct pipe_resource *res, int y0, int y1)
 {
+   if (g_rot_eff != 1) {           /* elish R2: rotated = whole-frame GPU draw, no scan window */
+      ElishFbBlitNow(pipe, res, y0, y1);
+      return;
+   }
    /* D1b-6a: DWM's composition first, then the blit inside the scan window (ELISH_SCANSYNC only) */
    if (g_scan_state == 0)
       g_scan_state = ElishScanInit() ? 1 : -1;
@@ -467,6 +700,10 @@ ElishFbBlit(struct pipe_context *pipe, struct pipe_resource *res, int y0, int y1
 static void
 ElishFbBlitNow(struct pipe_context *pipe, struct pipe_resource *res, int y0, int y1)
 {
+   if (g_rot_eff != 1) {           /* elish R2 (a failure is retried on the CPU path next frame) */
+      ElishRotDraw(pipe, res, g_fbtex);
+      return;
+   }
    struct pipe_blit_info b;
    memset(&b, 0, sizeof b);
    b.src.resource = res;
@@ -578,6 +815,92 @@ ElishDbInit(struct pipe_screen *screen)
    return true;
 }
 
+/*
+ * elish F1 (120 fps): asynchronous flip.  Before F1 every present waited (fence_finish) for all of
+ * DWM's GPU work plus the blit, then flipped - DWM's CPU work for the next frame and the GPU work of
+ * this one never overlapped (~7 + ~7 ms > 8.3 ms).  Now the present submits the blit with a fence and
+ * returns; a worker thread waits for the fence and issues the flip escape.  The next present first
+ * waits for the worker (flip issued), then for the latch as before, so the back buffer is never
+ * written while it is scanned out.  Off with ELISH_SYNC_FLIP; any worker failure = synchronous again.
+ */
+static HANDLE g_fw_go, g_fw_done;
+static struct pipe_screen *g_fw_screen;
+static struct pipe_fence_handle *g_fw_fence;
+static unsigned g_fw_buf;
+static volatile LONG g_fw_busy, g_fw_err;
+static int g_fw = 0;               /* 0 untried, 1 on, -1 off */
+static double g_fw_gpu_ms, g_fw_idle_wait_ms;
+static unsigned g_fw_jobs;
+
+static DWORD WINAPI
+ElishFlipWorker(void *unused)
+{
+   (void)unused;
+   for (;;) {
+      WaitForSingleObject(g_fw_go, INFINITE);
+      if (!InterlockedCompareExchange(&g_fw_busy, 1, 1))
+         continue;
+      const double a = ElishNowMs();
+      struct pipe_fence_handle *fence = g_fw_fence;
+      g_fw_fence = NULL;
+      if (fence) {
+         if (!g_fw_screen->fence_finish(g_fw_screen, NULL, fence, 1000000000ull))
+            InterlockedExchange(&g_fw_err, 1);
+         g_fw_screen->fence_reference(g_fw_screen, &fence, NULL);
+      }
+      struct elish_escape_flip f;
+      if (!g_fw_err && ElishFlipEscape(g_fw_buf, 0, &f) != 0)
+         InterlockedExchange(&g_fw_err, 2);
+      g_fw_gpu_ms += ElishNowMs() - a;
+      g_fw_jobs++;
+      InterlockedExchange(&g_fw_busy, 0);
+      SetEvent(g_fw_done);
+   }
+   return 0;
+}
+
+static bool
+ElishFwInit(struct pipe_screen *screen)
+{
+   char v[4];
+   if (GetEnvironmentVariableA("ELISH_SYNC_FLIP", v, sizeof v)) {
+      ElishFbLog("elishumd: F1 async flip: off (ELISH_SYNC_FLIP)");
+      return false;
+   }
+   g_fw_screen = screen;
+   g_fw_go = CreateEventA(NULL, FALSE, FALSE, NULL);
+   g_fw_done = CreateEventA(NULL, FALSE, FALSE, NULL);
+   HANDLE t = (g_fw_go && g_fw_done) ? CreateThread(NULL, 64 * 1024, ElishFlipWorker, NULL, 0, NULL) : NULL;
+   if (!t) {
+      ElishFbLog("elishumd: F1 async flip: worker not started - synchronous flips");
+      return false;
+   }
+   SetThreadPriority(t, THREAD_PRIORITY_TIME_CRITICAL);
+   CloseHandle(t);
+   ElishFbLog("elishumd: F1 async flip: READY (worker waits for the GPU and flips)");
+   return true;
+}
+
+/* wait until the worker has issued the last flip; false = the worker failed (stay synchronous) */
+static bool
+ElishFwIdle(void)
+{
+   if (g_fw <= 0)
+      return true;
+   const double a = ElishNowMs();
+   for (int i = 0; i < 40 && InterlockedCompareExchange(&g_fw_busy, 0, 0); i++)
+      WaitForSingleObject(g_fw_done, 50);
+   g_fw_idle_wait_ms += ElishNowMs() - a;
+   const bool stuck = InterlockedCompareExchange(&g_fw_busy, 0, 0) != 0;
+   if (stuck || g_fw_err) {
+      ElishFbLog("elishumd: F1 async flip: worker %s (err %ld) - synchronous flips from now on",
+                 stuck ? "stuck 2 s" : "failed", (long)g_fw_err);
+      g_fw = -1;
+      return !stuck;            /* stuck: a late flip may still come - leave double buffering */
+   }
+   return true;
+}
+
 /* the frame -> the back buffer, then flip.  false = double buffering failed (caller blits buffer 0) */
 static bool
 ElishDbPresent(struct pipe_context *pipe, struct pipe_resource *res)
@@ -585,6 +908,11 @@ ElishDbPresent(struct pipe_context *pipe, struct pipe_resource *res)
    struct pipe_screen *screen = pipe->screen;
    struct elish_escape_flip f;
    const double t0 = ElishNowMs();
+   if (g_fw == 0)
+      g_fw = ElishFwInit(screen) ? 1 : -1;
+   /* F1: the previous frame's flip must have been issued before we look at the latch */
+   if (!ElishFwIdle())
+      return false;
    /* 1. the last flip must have latched: until then the back buffer is still on screen */
    LONG st = ElishFlipEscape(ELISH_FLIP_WAIT, 0, &f);
    if (st == 0 && f.pending) {
@@ -601,9 +929,25 @@ ElishDbPresent(struct pipe_context *pipe, struct pipe_resource *res)
       return false;
    if (f.waited_us == ~0u)
       g_db_timeouts++;
+   /* elish R2: the KMD flips back to buffer 0 by itself for CPU presents - its front is the truth */
+   if (f.front <= 1u)
+      g_front = f.front;
    const double t1 = ElishNowMs();
    /* 2. blit into the back buffer and wait for the GPU */
    const unsigned back = g_front ^ 1u;
+   if (g_rot_eff != 1) {
+      /* elish R2: rotated draw into the back buffer (waits for the GPU itself) */
+      if (!ElishRotDraw(pipe, res, back ? g_fbtex1 : g_fbtex))
+         return true;             /* frame dropped; the next one takes the CPU path (KMD rotates) */
+      st = ElishFlipEscape(back, 0, &f);
+      if (st != 0)
+         return false;
+      g_front = back;
+      g_db_frames++;
+      g_db_wait_ms += t1 - t0;
+      g_db_blit_ms += ElishNowMs() - t1;
+      return true;
+   }
    struct pipe_blit_info b;
    memset(&b, 0, sizeof b);
    b.src.resource = res;
@@ -617,6 +961,18 @@ ElishDbPresent(struct pipe_context *pipe, struct pipe_resource *res)
    pipe->blit(pipe, &b);
    struct pipe_fence_handle *fence = NULL;
    pipe->flush(pipe, &fence, 0);
+   if (g_fw > 0 && fence) {
+      /* F1: hand fence + buffer to the worker and return to DWM at once */
+      g_fw_fence = fence;
+      g_fw_buf = back;
+      InterlockedExchange(&g_fw_busy, 1);
+      SetEvent(g_fw_go);
+      g_front = back;
+      g_db_frames++;
+      g_db_wait_ms += t1 - t0;
+      g_db_blit_ms += ElishNowMs() - t1;
+      return true;
+   }
    if (fence) {
       screen->fence_finish(screen, NULL, fence, OS_TIMEOUT_INFINITE);
       screen->fence_reference(screen, &fence, NULL);
@@ -637,6 +993,7 @@ ElishDbPresent(struct pipe_context *pipe, struct pipe_resource *res)
 static void
 ElishDbOff(const char *why)
 {
+   ElishFwIdle();               /* F1: no late flip from the worker after this */
    ElishFbLog("elishumd: doublebuf: %s - single buffer from now on", why);
    g_db = -1;
    if (g_front != 0) {
@@ -933,6 +1290,14 @@ ElishPresentToFb(struct pipe_context *pipe, struct pipe_resource *res, int y0, i
                    g_db_frames, g_db_waits, g_db_wait_ms / g_db_frames, g_db_blit_ms / g_db_frames, g_db_timeouts, g_front);
          l[sizeof l - 1] = 0;
          ElishTraceLine(l);
+         if (g_fw > 0 && g_fw_jobs) {   /* F1 */
+            _snprintf(l, sizeof l - 1, "elishumd: F1 async flip: %u jobs, worker gpu-wait+flip avg %.2f ms, present waited for the worker avg %.2f ms",
+                      g_fw_jobs, g_fw_gpu_ms / g_fw_jobs, g_fw_idle_wait_ms / g_db_frames);
+            l[sizeof l - 1] = 0;
+            ElishTraceLine(l);
+            g_fw_jobs = 0;
+            g_fw_gpu_ms = g_fw_idle_wait_ms = 0;
+         }
          g_db_frames = g_db_waits = g_db_timeouts = 0;
          g_db_wait_ms = g_db_blit_ms = 0;
       }
@@ -960,7 +1325,12 @@ ElishPresentToFb(struct pipe_context *pipe, struct pipe_resource *res, int y0, i
     * present copies the whole frame.  On the CPU path the safety refresh (every 60th frame) now runs
     * even when the tracking says nothing changed (D1b-4k skipped it then, so a missed write path
     * stayed stale forever). */
+   ElishRotUpdate(res);              /* elish R2: committed rotation (escape "EROT") */
    const bool fbblit = ElishFbTexReady(pipe->screen, res);
+   if (!fbblit)
+      ElishFwIdle();               /* F1: the CPU path writes buffer 0 - the worker's flip must be out */
+   if (!fbblit)
+      g_rot_eff = 1;                 /* CPU path: the KMD rotates */
    /* D1b-5a: safety refresh every 20th frame (was 60: ~1.5 s of stale rows the user noticed) */
    const bool safety = g_partial_off || (frame <= 20) || (frame % 200 == 0) || (frame % 20 == 0);
    if (y0 >= y1 && !fbblit && !safety) {   /* nothing drawn since the framebuffer matched this buffer */
@@ -1005,7 +1375,7 @@ ElishPresentToFb(struct pipe_context *pipe, struct pipe_resource *res, int y0, i
          ElishTraceLine(l);
       }
       /* D1b-5b: FB vs presented buffer on frames 30, 31, 100 and every 200th from 300 on */
-      if (g_elish_trace && g_db <= 0 &&
+      if (g_elish_trace && g_db <= 0 && g_rot_eff == 1 &&
           (frame == 30 || frame == 31 || frame == 100 || (frame >= 300 && frame % 200 == 100)))
          ElishFbCheck(pipe, res, frame);
       last_t = b0;
@@ -1158,9 +1528,47 @@ ElishPresentToFb(struct pipe_context *pipe, struct pipe_resource *res, int y0, i
 struct pipe_resource *g_elish_dump_src;
 ULONGLONG g_elish_dump_trigger_ms;
 
-static bool
+/* elish V4-diag: what does an app actually draw?  Samples every 8th pixel of a 4-byte texture
+ * (stalls: call rarely) and logs alpha==0 / alpha==255 shares and the mean colour. */
+void
+ElishPixelStats(struct pipe_context *pipe, struct pipe_resource *res, const char *tag)
+{
+   if (!pipe || !res || res->target != PIPE_TEXTURE_2D || util_format_get_blocksize(res->format) != 4)
+      return;
+   struct pipe_transfer *transfer = NULL;
+   struct pipe_box box;
+   u_box_2d(0, 0, res->width0, res->height0, &box);
+   const uint8_t *map = (const uint8_t *)pipe->texture_map(pipe, res, 0, PIPE_MAP_READ, &box, &transfer);
+   if (!map) {
+      DebugPrintf("elishumd: pixstats %s: map FAILED\n", tag);
+      return;
+   }
+   unsigned long long n = 0, a0 = 0, a255 = 0, s0 = 0, s1 = 0, s2 = 0, s3 = 0, black = 0;
+   for (unsigned y = 0; y < res->height0; y += 8) {
+      const uint8_t *row = map + (size_t)y * transfer->stride;
+      for (unsigned x = 0; x < res->width0; x += 8) {
+         const uint8_t *p = row + x * 4;
+         n++;
+         s0 += p[0]; s1 += p[1]; s2 += p[2]; s3 += p[3];
+         a0 += p[3] == 0;
+         a255 += p[3] == 255;
+         black += (p[0] | p[1] | p[2]) == 0;
+      }
+   }
+   pipe->texture_unmap(pipe, transfer);
+   if (!n)
+      return;
+   DebugPrintf("elishumd: pixstats %s: %ux%u fmt %d: mean bytes %llu %llu %llu a %llu; alpha0 %llu%% alpha255 %llu%% rgb-black %llu%%\n",
+               tag, res->width0, res->height0, (int)res->format, s0 / n, s1 / n, s2 / n, s3 / n,
+               a0 * 100 / n, a255 * 100 / n, black * 100 / n);
+}
+
+bool ElishSaveBmp(struct pipe_context *pipe, struct pipe_resource *res, const char *path, bool talk,
+                  unsigned shift);
+
+bool
 ElishSaveBmp(struct pipe_context *pipe, struct pipe_resource *res, const char *path, bool talk,
-             unsigned shift = 1)
+             unsigned shift)
 {
    /* elish D1b-6v: shift = 1 half size, 2 quarter size; 2-byte formats (R16_UINT ...) saved as
     * R = high byte, G = low byte */
@@ -1704,7 +2112,57 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
       b = b ? b + 1 : exe;
       is_dwm = _stricmp(b, "dwm.exe") == 0 ? 1 : 0;
    }
-   if (!is_dwm && !force_fb && (!hWnd || !IsWindow(hWnd))) {
+   /* elish V5: a window with WS_EX_NOREDIRECTIONBITMAP has no GDI surface, so the GDI blit below
+    * draws nothing (Wallpaper Engine's LAYERED|NOREDIRECTIONBITMAP wallpaper window stayed empty
+    * for every wallpaper).  Such a window gets the standard pfnPresentCb path when the runtime gave
+    * the buffer a shared present allocation.  ELISH_NO_V5=1 = old behaviour. */
+   static int v5_off = -1;
+   if (v5_off < 0) {
+      char v[4];
+      v5_off = GetEnvironmentVariableA("ELISH_NO_V5", v, sizeof v) ? 1 : 0;
+   }
+   bool noredir = !v5_off && hWnd && IsWindow(hWnd) && pSrcResource->hShareAlloc &&
+                  (GetWindowLongPtrA(hWnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP);
+   /* elish V6: dxgkrnl refuses that pfnPresentCb (0x80004005 for every legacy windowed BLT present:
+    * a redirected blt needs the KMD's DxgkDdiPresent).  A NOREDIRECTIONBITMAP window without content
+    * is see-through, so once refused, draw the frame with GDI into the nearest ancestor that HAS a
+    * GDI surface (Wallpaper Engine: the WorkerW behind the icons), at the child's position, with a
+    * DC that does not clip children.  ELISH_NO_V6=1 = keep trying pfnPresentCb. */
+   static unsigned v6_refused;
+   static int v6_off = -1;
+   if (v6_off < 0) {
+      char v[4];
+      v6_off = GetEnvironmentVariableA("ELISH_NO_V6", v, sizeof v) ? 1 : 0;
+   }
+   HWND gdi_wnd = hWnd;
+   POINT gdi_off = { 0, 0 };
+   bool gdi_parent = false;
+   if (noredir && !v6_off && v6_refused > 0) {
+      HWND p = GetAncestor(hWnd, GA_PARENT);
+      while (p && p != GetDesktopWindow() && (GetWindowLongPtrA(p, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP))
+         p = GetAncestor(p, GA_PARENT);
+      if (p && p != GetDesktopWindow()) {
+         MapWindowPoints(hWnd, p, &gdi_off, 1);
+         gdi_wnd = p;
+         gdi_parent = true;
+         noredir = false;   /* -> the GDI path below */
+         static unsigned plogged;
+         if (plogged < 3) {
+            plogged++;
+            DebugPrintf("elishumd: V6: pfnPresentCb refused %u x - GDI into ancestor %p at %ld,%ld (child %p)\n",
+                        v6_refused, (void *)p, gdi_off.x, gdi_off.y, (void *)hWnd);
+         }
+      }
+   }
+   if (noredir) {
+      static unsigned nlogged;
+      if (nlogged < 5) {
+         nlogged++;
+         DebugPrintf("elishumd: V5: hWindow %p has WS_EX_NOREDIRECTIONBITMAP (ex 0x%llx) -> pfnPresentCb, not GDI\n",
+                     (void *)hWnd, (unsigned long long)GetWindowLongPtrA(hWnd, GWL_EXSTYLE));
+      }
+   }
+   if (!is_dwm && !force_fb && (!hWnd || !IsWindow(hWnd) || noredir)) {
       ElishStaleResolve(pipe, res, false);
       /* elish D1b-6s/6t: the finished frame -> the shared buffer DWM samples (the app drew into a shadow);
        * other dirty shadows of this device (the XAML atlas) go along */
@@ -1729,6 +2187,8 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
          cb.BroadcastContextCount = 0;
          hr = device->pDXGIBaseCallbacks->pfnPresentCb(device->hDevice, &cb);
       }
+      if (noredir && FAILED(hr))
+         v6_refused++;   /* elish V6: next present of this window goes through the ancestor */
       static unsigned alogged, afail;
       if (alogged < 20 || (FAILED(hr) && afail < 20)) {
          alogged++;
@@ -1742,6 +2202,10 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
          l[sizeof l - 1] = 0;
          ElishTraceLine(l);
       }
+      /* elish V9: on a bridge thread a swallowed refusal left the runtime's present tracking broken (d3d11
+       * crashed on the 3rd V8 Present): report it there, the bridge then falls back to GDI */
+      if (FAILED(hr) && ElishBridgeOnThread())
+         return hr;
       return S_OK;   /* a refused present only leaves the window stale; never fail the app's device */
    }
    if (!hWnd || !IsWindow(hWnd) || force_fb) {
@@ -1794,33 +2258,184 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
       return S_OK;
    }
 
+   /* elish V8: the NOREDIRECTIONBITMAP window (Wallpaper Engine) gets a DirectComposition bridge
+    * (Bridge.cpp): one GPU blit into the bridge swap chain's buffer, the bridge thread presents it and DWM
+    * composes it.  No readback, no GDI.  While the bridge is being created (or if it failed) the V7/V6
+    * GDI path below still runs; while it is busy with the previous frame this frame is dropped.
+    * ELISH_NO_V8=1 = V7.  ELISH_V8_ALL=1 = every windowed present (host test bed). */
+   static int v8_off = -1, v8_all;
+   if (v8_off < 0) {
+      char v[8];
+      v8_off = GetEnvironmentVariableA("ELISH_NO_V8", v, sizeof v) ? 1 : 0;
+      v8_all = GetEnvironmentVariableA("ELISH_V8_ALL", v, sizeof v) ? 1 : 0;
+      DebugPrintf("elishumd: V8: DComp bridge %s%s\n", v8_off ? "off" : "on", v8_all ? " (all windowed presents)" : "");
+   }
+   if (!v8_off && (gdi_parent || v8_all)) {
+      void *br = NULL, *bbr = NULL;
+      const int st = ElishBridgeGet(hWnd, (void *)pipe->screen, res->width0, res->height0, &br, &bbr);
+      static unsigned v8_frames, v8_drops;
+      if (st == 1) {
+         if (++v8_drops <= 3 || v8_drops % 1000 == 0)
+            DebugPrintf("elishumd: V8: bridge busy, frame dropped (%u)\n", v8_drops);
+         return S_OK;
+      }
+      Resource *bb = (Resource *)bbr;
+      if (st == 2 && bb && bb->resource) {
+         struct pipe_resource *dst = bb->resource;
+         ElishStaleResolve(pipe, res, false);
+         struct pipe_blit_info bi;
+         memset(&bi, 0, sizeof bi);
+         bi.src.resource = res;
+         bi.src.format = util_format_linear(res->format);
+         bi.src.box.width = (int)res->width0;
+         bi.src.box.height = (int)res->height0;
+         bi.src.box.depth = 1;
+         bi.dst.resource = dst;
+         bi.dst.format = util_format_linear(dst->format);
+         bi.dst.box.width = (int)dst->width0;
+         bi.dst.box.height = (int)dst->height0;
+         bi.dst.box.depth = 1;
+         bi.mask = PIPE_MASK_RGBA;
+         bi.filter = (dst->width0 == res->width0 && dst->height0 == res->height0) ?
+                     PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
+         LARGE_INTEGER t0, t1, qf;
+         QueryPerformanceCounter(&t0);
+         pipe->blit(pipe, &bi);
+         struct pipe_fence_handle *fence = NULL;
+         pipe->flush(pipe, &fence, 0);
+         if (fence) {
+            pipe->screen->fence_finish(pipe->screen, NULL, fence, 1000000000ull);
+            pipe->screen->fence_reference(pipe->screen, &fence, NULL);
+         }
+         QueryPerformanceCounter(&t1);
+         /* proof on the device: what the bridge buffer holds (quarter-size BMP), frames 60 and 3000 */
+         if (v8_frames + 1 == 60 || v8_frames + 1 == 3000) {
+            char path[MAX_PATH];
+            _snprintf(path, sizeof path - 1, "C:\\Users\\Public\\elish-v8-%lu-bridge-%u.bmp",
+                      GetCurrentProcessId(), v8_frames + 1);
+            path[sizeof path - 1] = 0;
+            ElishPixelStats(pipe, dst, "V8 bridge buffer");
+            ElishSaveBmp(pipe, dst, path, true, 2);
+         }
+         ElishBridgeKick(br);
+         if (++v8_frames <= 5 || v8_frames % 900 == 0) {
+            QueryPerformanceFrequency(&qf);
+            DebugPrintf("elishumd: V8: frame #%u %ux%u %s -> bridge %ux%u %s, blit+wait %.2f ms (dropped %u)\n",
+                        v8_frames, res->width0, res->height0, util_format_short_name(res->format),
+                        dst->width0, dst->height0, util_format_short_name(dst->format),
+                        (t1.QuadPart - t0.QuadPart) * 1000.0 / qf.QuadPart, v8_drops);
+         }
+         return S_OK;
+      }
+   }
+
+   /* elish V7: the GDI-into-ancestor path (Wallpaper Engine) costs a full-size GPU readback, an
+    * R/B swap of every pixel and a GDI copy per frame, all in an x64-emulated process.  Cap it at
+    * ELISH_V7_FPS (default 30) and let the GPU shrink the frame by ELISH_V7_SCALE (default 2) and
+    * convert it to BGRA first; GDI stretches it back.  ELISH_NO_V7=1 = V6 behaviour.
+    * ELISH_V7_ALL=1 = every GDI present (host test bed). */
+   static int v7_off = -1, v7_all, v7_fps, v7_scale;
+   if (v7_off < 0) {
+      char v[16];
+      v7_off = GetEnvironmentVariableA("ELISH_NO_V7", v, sizeof v) ? 1 : 0;
+      v7_all = GetEnvironmentVariableA("ELISH_V7_ALL", v, sizeof v) ? 1 : 0;
+      v7_fps = GetEnvironmentVariableA("ELISH_V7_FPS", v, sizeof v) ? atoi(v) : 30;
+      v7_scale = GetEnvironmentVariableA("ELISH_V7_SCALE", v, sizeof v) ? atoi(v) : 2;
+      if (v7_scale < 1 || v7_scale > 4)
+         v7_scale = 2;
+      DebugPrintf("elishumd: V7: %s fps cap %d scale %d%s\n", v7_off ? "off" : "on", v7_fps,
+                  v7_scale, v7_all ? " (all GDI presents)" : "");
+   }
+   struct pipe_resource *src = res;
+   if (!v7_off && (gdi_parent || v7_all)) {
+      if (v7_fps > 0) {
+         static LARGE_INTEGER qf;
+         if (!qf.QuadPart)
+            QueryPerformanceFrequency(&qf);
+         LARGE_INTEGER now;
+         QueryPerformanceCounter(&now);
+         /* 0.9 x the period: a 30 fps app presenting with jitter still lands every frame */
+         const long long period = qf.QuadPart * 9 / (10LL * v7_fps);
+         if (device->v7_last && now.QuadPart - device->v7_last < period) {
+            static unsigned skipped;
+            if (++skipped == 1 || skipped % 3000 == 0)
+               DebugPrintf("elishumd: V7: %u frames skipped by the fps cap\n", skipped);
+            return S_OK;
+         }
+         device->v7_last = now.QuadPart;
+      }
+      const unsigned dw = MAX2(res->width0 / v7_scale, 1u), dh = MAX2(res->height0 / v7_scale, 1u);
+      const enum pipe_format sfmt = util_format_linear(res->format);
+      const bool ok_fmt = sfmt == PIPE_FORMAT_R8G8B8A8_UNORM || sfmt == PIPE_FORMAT_R8G8B8X8_UNORM ||
+                          sfmt == PIPE_FORMAT_B8G8R8A8_UNORM || sfmt == PIPE_FORMAT_B8G8R8X8_UNORM;
+      if (ok_fmt) {
+         struct pipe_resource *t = device->v7_tex;
+         if (t && (t->width0 != dw || t->height0 != dh))
+            pipe_resource_reference(&device->v7_tex, NULL);
+         if (!device->v7_tex) {
+            struct pipe_resource tmpl;
+            memset(&tmpl, 0, sizeof tmpl);
+            tmpl.target = PIPE_TEXTURE_2D;
+            tmpl.format = PIPE_FORMAT_B8G8R8A8_UNORM;
+            tmpl.width0 = dw;
+            tmpl.height0 = dh;
+            tmpl.depth0 = 1;
+            tmpl.array_size = 1;
+            tmpl.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+            tmpl.usage = PIPE_USAGE_DEFAULT;
+            device->v7_tex = pipe->screen->resource_create(pipe->screen, &tmpl);
+            DebugPrintf("elishumd: V7: scratch %ux%u BGRA for a %ux%u %s frame = %p\n", dw, dh,
+                        res->width0, res->height0, util_format_short_name(res->format),
+                        (void *)device->v7_tex);
+         }
+         if (device->v7_tex) {
+            struct pipe_blit_info bi;
+            memset(&bi, 0, sizeof bi);
+            bi.src.resource = res;
+            bi.src.format = sfmt;   /* raw bytes, no sRGB decode */
+            u_box_2d(0, 0, res->width0, res->height0, &bi.src.box);
+            bi.dst.resource = device->v7_tex;
+            bi.dst.format = PIPE_FORMAT_B8G8R8A8_UNORM;
+            u_box_2d(0, 0, dw, dh, &bi.dst.box);
+            bi.mask = PIPE_MASK_RGBA;
+            bi.filter = v7_scale > 1 ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
+            pipe->blit(pipe, &bi);
+            src = device->v7_tex;
+         }
+      }
+   }
+
    struct pipe_transfer *transfer = NULL;
    struct pipe_box box;
-   u_box_2d(0, 0, res->width0, res->height0, &box);
-   const uint8_t *map = (const uint8_t *)pipe->texture_map(pipe, res, 0, PIPE_MAP_READ, &box, &transfer);
+   u_box_2d(0, 0, src->width0, src->height0, &box);
+   const uint8_t *map = (const uint8_t *)pipe->texture_map(pipe, src, 0, PIPE_MAP_READ, &box, &transfer);
    if (!map)
       return S_OK;
 
-   const unsigned w = res->width0, h = res->height0;
-   const bool swap_rb = res->format == PIPE_FORMAT_R8G8B8A8_UNORM ||
-                        res->format == PIPE_FORMAT_R8G8B8X8_UNORM ||
-                        res->format == PIPE_FORMAT_R8G8B8A8_SRGB;
-   const bool bgra = res->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
-                     res->format == PIPE_FORMAT_B8G8R8X8_UNORM ||
-                     res->format == PIPE_FORMAT_B8G8R8A8_SRGB;
+   const unsigned w = src->width0, h = src->height0;
+   const bool swap_rb = src->format == PIPE_FORMAT_R8G8B8A8_UNORM ||
+                        src->format == PIPE_FORMAT_R8G8B8X8_UNORM ||
+                        src->format == PIPE_FORMAT_R8G8B8A8_SRGB;
+   const bool bgra = src->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+                     src->format == PIPE_FORMAT_B8G8R8X8_UNORM ||
+                     src->format == PIPE_FORMAT_B8G8R8A8_SRGB;
    if (swap_rb || bgra) {
       /* Copy rows out in bulk first (the map may be uncached GPU memory), swap in system memory. */
-      static uint32_t *pixels;
+      static uint32_t *pixels_buf;
       static size_t pixels_size;
       size_t need = (size_t)w * h * 4;
-      if (pixels_size < need) {
-         free(pixels);
-         pixels = (uint32_t *)malloc(need);
-         pixels_size = pixels ? need : 0;
+      /* elish V7: tightly packed BGRA (the V7 scratch) goes to GDI straight from the map */
+      const bool direct = src != res && bgra && transfer->stride == w * 4;
+      if (!direct && pixels_size < need) {
+         free(pixels_buf);
+         pixels_buf = (uint32_t *)malloc(need);
+         pixels_size = pixels_buf ? need : 0;
       }
+      uint32_t *pixels = direct ? (uint32_t *)map : pixels_buf;
       if (pixels) {
-         for (unsigned y = 0; y < h; y++)
-            memcpy(pixels + (size_t)y * w, map + (size_t)y * transfer->stride, (size_t)w * 4);
+         if (!direct)
+            for (unsigned y = 0; y < h; y++)
+               memcpy(pixels + (size_t)y * w, map + (size_t)y * transfer->stride, (size_t)w * 4);
          if (swap_rb) {
             for (size_t i = 0; i < (size_t)w * h; i++) {
                uint32_t v = pixels[i];
@@ -1837,16 +2452,26 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
          bmi.bmiHeader.biCompression = BI_RGB;
          RECT rc;
          GetClientRect(hWnd, &rc);
-         HDC hdc = GetDC(hWnd);
+         /* elish V6: gdi_wnd = an ancestor for NOREDIRECTIONBITMAP windows (DC without child clipping) */
+         HDC hdc = gdi_parent ? GetDCEx(gdi_wnd, NULL, DCX_CACHE) : GetDC(hWnd);
          if (hdc) {
+            const int ox = gdi_off.x, oy = gdi_off.y;
             if ((LONG)w == rc.right && (LONG)h == rc.bottom) {
-               SetDIBitsToDevice(hdc, 0, 0, w, h, 0, 0, 0, h, pixels, &bmi, DIB_RGB_COLORS);
+               SetDIBitsToDevice(hdc, ox, oy, w, h, 0, 0, 0, h, pixels, &bmi, DIB_RGB_COLORS);
             } else {
                SetStretchBltMode(hdc, COLORONCOLOR);
-               StretchDIBits(hdc, 0, 0, rc.right, rc.bottom, 0, 0, w, h, pixels, &bmi,
+               StretchDIBits(hdc, ox, oy, rc.right, rc.bottom, 0, 0, w, h, pixels, &bmi,
                              DIB_RGB_COLORS, SRCCOPY);
             }
-            ReleaseDC(hWnd, hdc);
+            ReleaseDC(gdi_parent ? gdi_wnd : hWnd, hdc);
+            if (gdi_parent) {
+               static unsigned glogged;
+               if (glogged < 3 || (glogged < 1000 && ++glogged % 300 == 0)) {
+                  if (glogged < 3) glogged++;
+                  DebugPrintf("elishumd: V6: frame %ux%u -> ancestor %p client %ldx%ld at %d,%d\n",
+                              w, h, (void *)gdi_wnd, rc.right, rc.bottom, ox, oy);
+               }
+            }
          }
       }
    } else if (logged < 4) {

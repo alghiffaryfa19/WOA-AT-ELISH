@@ -120,6 +120,7 @@ struct ElishPrimaryInfo {
    UINT width, height, pitch, format;
    UINT vidpn_source;
    UINT flags;
+   UINT rotation;     /* R9 (version 2): the mode's DXGI_DDI_MODE_ROTATION, for DescribeAllocation */
 };
 
 static UINT
@@ -133,7 +134,7 @@ ElishPrimaryAllocate(Device *pDevice, HANDLE hRTResource, const D3D10DDIARG_CREA
    info.pitch = info.width * 4u;
    info.kmd_size = (UINT64)info.pitch * info.height;
    info.magic = ELISH_PRIMARY_MAGIC;
-   info.version = 1;
+   info.version = 2;
    /* D3DDDIFORMAT of the scan-out format: A8R8G8B8 (21) for BGRA, A8B8G8R8 (32) for RGBA */
    switch ((unsigned)pd->ModeDesc.Format) {
    case 28: case 29: info.format = 32; break;     /* DXGI R8G8B8A8_UNORM(_SRGB) */
@@ -141,6 +142,7 @@ ElishPrimaryAllocate(Device *pDevice, HANDLE hRTResource, const D3D10DDIARG_CREA
    }
    info.vidpn_source = pd->VidPnSourceId;
    info.flags = 1u;   /* pixels by escape: elishrgpu must not copy this allocation */
+   info.rotation = (unsigned)pd->ModeDesc.Rotation;
 
    union {
       D3DDDI_ALLOCATIONINFO v1;
@@ -467,6 +469,18 @@ ElishShadowCopy(struct pipe_context *pipe, Resource *r)
       g_shadow_logged++;
       DebugPrintf("elishumd: D1b-6t: shadow %ux%u -> shared (sync #%u)\n", src->width0, src->height0, g_shadow_syncs);
    }
+   /* elish V4-diag: is the presented picture black / transparent?  (Wallpaper Engine: frames are
+    * produced but the LAYERED wallpaper window shows nothing.) */
+   if (g_shadow_syncs == 60 || g_shadow_syncs == 600 || g_shadow_syncs == 3000) {
+      char tag[48], path[MAX_PATH];
+      _snprintf(tag, sizeof tag - 1, "present #%u", g_shadow_syncs);
+      tag[sizeof tag - 1] = 0;
+      ElishPixelStats(pipe, src, tag);
+      _snprintf(path, sizeof path - 1, "C:\\Users\\Public\\elish-v4-%lu-present-%u.bmp",
+                GetCurrentProcessId(), g_shadow_syncs);
+      path[sizeof path - 1] = 0;
+      ElishSaveBmp(pipe, src, path, true, 2);
+   }
 }
 
 /* copy the dirty shadows of this context (and those bound as render targets) into the shared textures.
@@ -713,6 +727,19 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
                   pd ? (unsigned)pd->ModeDesc.Rotation : 0, pd ? pd->DriverFlags : 0);
    }
 
+   /* elish R7: no scan-out rotation in hardware.  A rotated primary that dwm wants NONPREROTATED is
+    * refused with DXGI_DDI_ERR_UNSUPPORTED, so the runtime creates a pre-rotated one (dwm rotates while
+    * composing).  R5: accepting it made dwm recreate the primary every ~80 ms and never present. */
+   if (pCreateResource->pPrimaryDesc &&
+       (pCreateResource->pPrimaryDesc->Flags & DXGI_DDI_PRIMARY_NONPREROTATED) &&
+       pCreateResource->pPrimaryDesc->ModeDesc.Rotation >= DXGI_DDI_MODE_ROTATION_ROTATE90 &&
+       pCreateResource->pPrimaryDesc->ModeDesc.Rotation <= DXGI_DDI_MODE_ROTATION_ROTATE270 &&
+       getenv("ELISH_REFUSE_NONPREROT") != NULL) {   /* R9: off - R8 showed dwm does not fall back, Windows reverts */
+      DebugPrintf("elishumd: R7: NONPREROTATED primary rot %u refused\n",
+                  (unsigned)pCreateResource->pPrimaryDesc->ModeDesc.Rotation);
+      SetError(hDevice, DXGI_DDI_ERR_UNSUPPORTED);
+      return;
+   }
    struct pipe_context *pipe = CastPipeContext(hDevice);
    struct pipe_screen *screen = pipe->screen;
 
@@ -755,6 +782,18 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
    templat.depth0     = pCreateResource->pMipInfoList[0].TexelDepth;
    templat.array_size = pCreateResource->ArraySize;
    templat.last_level = pCreateResource->MipLevels - 1;
+   /* elish V1: NV12 (video processor input) = one R8 texture W x (H + H/2): luma rows, then the
+    * interleaved CbCr rows - exactly NV12's memory layout, so Map / UpdateSubresource / copies work
+    * unchanged.  Only Video.cpp reads it as NV12. */
+   if (pCreateResource->Format == DXGI_FORMAT_NV12 && templat.target == PIPE_TEXTURE_2D &&
+       pCreateResource->MipLevels == 1) {
+      pResource->nv12H = templat.height0;
+      templat.format = PIPE_FORMAT_R8_UNORM;
+      templat.height0 = templat.height0 + (templat.height0 + 1) / 2;
+      DebugPrintf("elishumd: video: NV12 %ux%u texture = R8 %ux%u (bind 0x%x usage %d)\n",
+                  templat.width0, pResource->nv12H, templat.width0, templat.height0,
+                  pCreateResource->BindFlags, (int)pCreateResource->Usage);
+   }
    /* elish D2j: single sample = 0 for gallium.  zink refuses SHADER_IMAGE whenever
     * storage_sample_count is non-zero and the device lacks multisampled storage images
     * (A650/turnip) - an RGBA8 UAV texture failed with E_OUTOFMEMORY on the tablet. */
@@ -805,6 +844,18 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
    }
 
    pResource->resource = screen->resource_create(screen, &templat);
+   /* elish V2: turnip refused an NV12 (R8 3840x3240) texture with RENDER_TARGET bind on the
+    * tablet (wallpaper64's MF pipeline then gave up silently).  The video processor only reads
+    * NV12, so retry without render-target / shader-image binds. */
+   if (!pResource->resource && pResource->nv12H &&
+       (templat.bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SHADER_IMAGE))) {
+      unsigned old_bind = templat.bind;
+      templat.bind &= ~(PIPE_BIND_RENDER_TARGET | PIPE_BIND_SHADER_IMAGE);
+      pResource->resource = screen->resource_create(screen, &templat);
+      DebugPrintf("elishumd: video: NV12 %ux%u bind 0x%x failed, retry bind 0x%x -> %p\n",
+                  templat.width0, pResource->nv12H, old_bind, templat.bind,
+                  (void *)pResource->resource);
+   }
    ElishLogResource(pCreateResource, pResource->resource);   /* elish D1b-6r */
    if (!pResource->resource) {
       DebugPrintf("%s: failed to create resource\n", __func__);

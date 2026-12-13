@@ -34,6 +34,7 @@
 #include "DriverIncludes.h"
 #include "util/u_hash_table.h"
 #include "cso_cache/cso_context.h"
+#include "Bridge.h"   /* elish V8 */
 
 #define SUPPORT_MSAA 0
 #define SUPPORT_D3D10_1 1   /* elish D2g-1: FL 10_1 (the 10.1 entry points exist upstream) */
@@ -43,6 +44,7 @@
 struct Adapter
 {
    struct pipe_screen *screen;
+   bool bridge;   /* elish V8: screen borrowed from an app device for a DComp bridge (never parked/destroyed) */
 };
 
 
@@ -190,7 +192,21 @@ struct Device
    float vp_x0, vp_x1;
    struct pipe_resource *vs_cb0;
    unsigned vs_cb0_off, vs_cb0_size;
+   /* elish V1: video processor (Video.cpp), created on the first VideoProcessorBlt */
+   struct ElishVideo *video;
+   /* elish V7: GDI-present scratch (B8G8R8A8, downscaled) and the QPC time of the last GDI frame */
+   struct pipe_resource *v7_tex;
+   long long v7_last;
 };
+
+/* elish V1: D3D11 video processor DDI (Video.cpp) */
+void ElishPixelStats(struct pipe_context *pipe, struct pipe_resource *res, const char *tag);   /* V4-diag */
+bool ElishSaveBmp(struct pipe_context *pipe, struct pipe_resource *res, const char *path, bool talk,
+                  unsigned shift);
+HRESULT APIENTRY ElishRetrieveSubObject(D3D10DDI_HDEVICE hDevice, UINT32 id, SIZE_T inSize, void *in,
+                                        SIZE_T outSize, void *out);
+UINT ElishVideoFormatCaps(DXGI_FORMAT f);
+void ElishVideoDestroyDevice(struct Device *dev);
 
 /* elish D1b-6u: draw capture of the frames DWM dumps (Draw.cpp) */
 extern bool g_elish_draw_arm;
@@ -290,6 +306,8 @@ struct Resource
    bool gdiResident;     /* pfnMakeResidentCb succeeded (evict on release) */
    unsigned gdiToken;
    UINT64 gdiVa, gdiVaSize;
+   /* elish V1: NV12 texture = R8 texture W x (H + H/2); nv12H = H (0 = not NV12) */
+   UINT nv12H;
 };
 
 /* elish D1b-6c: swap-chain buffers whose content is "the newest frame, copy pending" after

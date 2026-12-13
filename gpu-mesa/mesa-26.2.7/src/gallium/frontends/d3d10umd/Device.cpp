@@ -209,6 +209,12 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
    }
 
 #if SUPPORT_D3D11
+   /* elish V1: the video function table (ID3D11VideoDevice) is handed out through RetrieveSubObject */
+   if ((pCreateData->Interface == D3DWDDM2_0_DDI_INTERFACE_VERSION ||
+        pCreateData->Interface == D3D11_1_DDI_INTERFACE_VERSION) && pCreateData->ppfnRetrieveSubObject) {
+      *pCreateData->ppfnRetrieveSubObject = ElishRetrieveSubObject;
+      DebugPrintf("elishumd: video: RetrieveSubObject installed\n");
+   }
    if (pCreateData->Interface == D3DWDDM2_0_DDI_INTERFACE_VERSION) {
       FillDeviceFuncs2_0(pCreateData->pWDDM2_0DeviceFuncs);
       /* elish D1b-2c: list the entries left NULL (a NULL the runtime calls = crash at pc 0) */
@@ -436,6 +442,9 @@ DestroyDevice(D3D10DDI_HDEVICE hDevice)   // IN
       pDevice->hContext = NULL;
    }
 
+   ElishVideoDestroyDevice(pDevice);   /* elish V1 */
+   pipe_resource_reference(&pDevice->v7_tex, NULL);   /* elish V7 */
+
    for (i = 0; i < PIPE_MAX_SO_BUFFERS; ++i) {
       pipe_so_target_reference(&pDevice->so_targets[i], NULL);
    }
@@ -620,11 +629,18 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
 
    *pFormatCaps = 0;
 
+   /* elish V1: NV12 is an R8 texture underneath (Resource.cpp), video processor in / out bits */
+   if (Format == DXGI_FORMAT_NV12) {
+      *pFormatCaps = ElishVideoFormatCaps(Format);
+      return;
+   }
+
    enum pipe_format format = FormatTranslate(Format, false);
    if (format == PIPE_FORMAT_NONE) {
       *pFormatCaps = D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED;
       return;
    }
+   *pFormatCaps |= ElishVideoFormatCaps(Format);
 
    if (Format == DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM) {
       /*

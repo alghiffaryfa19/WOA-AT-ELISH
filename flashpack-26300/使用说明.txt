@@ -1,0 +1,40 @@
+elish 一键刷机包（小米平板 5 Pro WiFi / elish）
+================================================
+包里有：
+- lgs3137 的驱动仓库；
+- 我们的 GPU 驱动：D3D11/Vulkan、GPU 显示 120Hz、DWM 栈溢出修复、F1 异步翻页；
+- elishclk：CPU 满频、内存带宽 max；
+- 横屏工具。
+Win11 本体不在包里。
+
+需要准备
+  1. 电脑：Windows 10/11 x64，能以管理员身份运行，至少留 1 GB 空间（放日志和 ESP 备份）。
+  2. 平板：安卓已 root（Magisk / KernelSU / APatch），已开 USB 调试并授权这台电脑。
+  3. 平板已按教程分好 Windows 分区：/dev/block/by-name/win（≥60 GB）和 /dev/block/by-name/esp。
+  4. 一个 Windows 11 ARM64 镜像（.iso / .wim / .esd），放进「把Win11放这里」文件夹。
+     脚本会自动选专业版，并检查镜像必须是 ARM64。
+
+刷机步骤
+  1. 把 Win11 镜像放进「把Win11放这里」。
+  2. 平板开机进安卓，用 USB 线连电脑。
+  3. （可选）双击「只检查不写入.cmd」：只检查镜像、root 和分区，不写任何东西。
+  4. 双击「一键刷机.cmd」，在 UAC 弹窗点「是」，看完提示后输入 YES。
+     - 平板会变成电脑的 U 盘（平板屏幕不会变化），adb 会断开，这是正常的。
+     - 接下来自动格式化 win 分区、写入 Win11、注入驱动、写启动文件，约 20-40 分钟，期间不要拔线。
+     - esp 分区原来的文件会先备份到 backup\esp-时间。
+  5. 提示「长按电源键」时，长按平板电源键约 10 秒强制重启。
+     脚本会自动等平板进安卓，切到 fastboot，再启动 Windows。UEFI 只用 fastboot boot 临时启动，不刷写。
+  6. 第一次开机：先走 Windows 设置（OOBE）；登录后会自动安装全部驱动（install-all + elish-post），然后自动重启。
+
+以后每次进 Windows
+  平板上的 Windows 重启或关机后，平板会回到安卓。这时连上电脑，双击「启动Windows.cmd」即可。
+
+装好之后
+  - GPU 显示 120Hz、CPU 满频、内存 max，在第二次开机（install-all 自动重启之后）生效。
+  - 横屏：运行 C:\elish\rot\B-横屏.cmd（另有 C-横屏反向 / D-竖屏）。设置不保存，重启后回到竖屏。
+  - 内存档位：双击 C:\elish\d3\ddr-*.reg 切换。
+  - 日志：电脑端在 logs\ 文件夹；平板端是 C:\elish\elish-post.log 和 C:\elish\umdgate.log。
+
+注意
+  - 包里有高通、小米、微软的文件和 GPU 固件，仅限个人使用，不要公开上传。
+  - 只动 win 和 esp 两个分区。刷之前建议自己备份好 GPT 和重要数据。

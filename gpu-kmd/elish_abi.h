@@ -92,6 +92,17 @@ struct elish_escape_fbinfo {
     unsigned long long size;    /* out: pitch * height */
 };
 
+/* R2 (2026-12-06, landscape): the committed VidPN path rotation (D3DKMDT_VPPR_*: 1 identity, 2 = 90,
+ * 3 = 180, 4 = 270 degrees clockwise).  With 90 / 270 the desktop is EG_FB_H x EG_FB_W; elishumd draws
+ * it rotated into the framebuffer, the KMD rotates every CPU write itself. */
+#define ELISH_ESCAPE_ROT_MAGIC 0x544F5245u      /* "EROT" */
+struct elish_escape_rot {
+    unsigned int magic;         /* in */
+    unsigned int version;       /* out: 1 */
+    unsigned int rotation;      /* out */
+    unsigned int reserved;
+};
+
 /* D1b-5b (2026-11-24): diagnostics - compare up to 32 framebuffer rows with the caller's mapped copy of
  * the frame (rows[] = row numbers; flags bit 0: source is RGBA).  Colour bits only (alpha/X ignored).
  * Out: mismatching pixels and the first one. */
@@ -162,6 +173,7 @@ struct elish_primary_info {
     unsigned int width, height, pitch, format;  /* format: D3DDDIFORMAT */
     unsigned int vidpn_source;
     unsigned int flags;             /* bit 0: pixels arrive by escape (do not copy this allocation) */
+    unsigned int rotation;          /* R9, version 2: DXGI_DDI_MODE_ROTATION of the mode (1-4 = D3DDDI_ROTATION) */
 };
 
 #endif

@@ -13,6 +13,7 @@
 #include <ntstrsafe.h>
 #include <dispmprt.h>
 #include "elish_abi.h"                      // W3: what turnip's tu_knl_wddm hands us
+#include "gpu_boot.h"                       // B1: GPU bring-up + DDR vote moved here from the PEP
 
 #define EG_TAG              'gGlE'
 #define EG_NODE_COUNT       1u
@@ -26,6 +27,7 @@
 // ---- log -------------------------------------------------------------------------------
 // Lock-free: callers at any IRQL claim a slot; a passive thread rewrites the log file.
 #define EG_LOG_SLOTS        2048u
+#define EG_LOG_KEEP         1280u       // R4b: kept from the start; the other 768 slots are a ring
 
 typedef struct _EG_LOG_ENTRY {
     const CHAR *Tag;
@@ -39,14 +41,23 @@ static volatile LONG g_LogStop;
 static HANDLE g_LogThread;
 static PVOID g_LogThreadObj;                // W1f: referenced, Unload waits for it to exit
 static KEVENT g_LogWake;
+static ULONG g_LoadNo;                      // G4b: elishrgpu loads in this boot (volatile registry key)
+static PVOID g_AnyAdapter;                  // G4b: last adapter from AddDevice, cleaned up in DriverUnload
 
 static VOID EgLog(const CHAR *tag, ULONG64 value)
 {
     LONG i = InterlockedIncrement(&g_LogNext) - 1;
     LARGE_INTEGER t;
 
-    if (i < 0 || (ULONG)i >= EG_LOG_SLOTS) {
+    if (i < 0) {
         return;
+    }
+    // R4b: the first EG_LOG_KEEP entries stay; after that the rest of the slots are a ring (the boot
+    // filled all 2048 slots, so nothing from a later rotation attempt ever reached the file).
+    if ((ULONG)i >= EG_LOG_SLOTS) {
+        i = (LONG)(EG_LOG_KEEP + ((ULONG)(i - (LONG)EG_LOG_KEEP) % (EG_LOG_SLOTS - EG_LOG_KEEP)));
+        g_Log[i].Tag = NULL;
+        KeMemoryBarrier();
     }
     KeQueryTickCount(&t);
     g_Log[i].Value = value;
@@ -60,6 +71,7 @@ static VOID EgLog(const CHAR *tag, ULONG64 value)
 // W1e: the first calls of every DDI are flushed to disk at once (when at PASSIVE_LEVEL):
 // W1d's boot bluescreen lost everything after the last once-a-second write.
 static VOID EgLogFlushNow(VOID);
+static VOID EgStopLogThread(VOID);
 #define EG_TRACE(name) do { static volatile LONG c_; LONG n_ = InterlockedIncrement(&c_); \
                             if (n_ <= 8) { EgLog(name, (ULONG)n_); EgLogFlushNow(); } } while (0)
 
@@ -78,13 +90,10 @@ static VOID EgLogWrite(VOID)
     IO_STATUS_BLOCK io;
     HANDLE file;
     CHAR *text;
-    ULONG used = 0, n, i;
+    ULONG used = 0, n, i, total;
     NTSTATUS status;
 
-    n = (ULONG)g_LogNext;
-    if (n > EG_LOG_SLOTS) {
-        n = EG_LOG_SLOTS;
-    }
+    n = (ULONG)g_LogNext;               // R4b: the raw count (the ring keeps changing past the end)
     if (n == g_LogWritten) {
         return;                             // nothing new (racy read is fine: next pass)
     }
@@ -93,28 +102,37 @@ static VOID EgLogWrite(VOID)
         return;
     }
     KeWaitForSingleObject(&g_LogLock, Executive, KernelMode, FALSE, NULL);
-    n = (ULONG)g_LogNext;
-    if (n > EG_LOG_SLOTS) {
-        n = EG_LOG_SLOTS;
-    }
+    total = (ULONG)g_LogNext;
+    n = (total > EG_LOG_SLOTS) ? EG_LOG_SLOTS : total;
     for (i = 0; i < n; i++) {
-        const CHAR *tag = g_Log[i].Tag;
+        // R4b: past the end, the ring part is written oldest first
+        ULONG s = i;
+        const CHAR *tag;
         CHAR line[96];
         size_t len;
 
+        if (total > EG_LOG_SLOTS && i >= EG_LOG_KEEP) {
+            s = EG_LOG_KEEP + ((total - EG_LOG_KEEP) + (i - EG_LOG_KEEP)) % (EG_LOG_SLOTS - EG_LOG_KEEP);
+        }
+        tag = g_Log[s].Tag;
         if (tag == NULL) {
             continue;
         }
         if (!NT_SUCCESS(RtlStringCbPrintfA(line, sizeof(line), "%08x %s = %I64x\r\n",
-                                           g_Log[i].Tick, tag, g_Log[i].Value))) {
+                                           g_Log[s].Tick, tag, g_Log[s].Value))) {
             continue;
         }
         len = strlen(line);
         RtlCopyMemory(text + used, line, len);
         used += (ULONG)len;
     }
-    RtlInitUnicodeString(&path, (g_LogFlip++ & 1u) ? L"\\SystemRoot\\elish-gpu-kmd-b.log"
-                                                     : L"\\SystemRoot\\elish-gpu-kmd.log");
+    if (g_LoadNo > 1) {                     // G4b: a reload in the same boot keeps the first load's files
+        RtlInitUnicodeString(&path, (g_LogFlip++ & 1u) ? L"\\SystemRoot\\elish-gpu-kmd-rb.log"
+                                                         : L"\\SystemRoot\\elish-gpu-kmd-r.log");
+    } else {
+        RtlInitUnicodeString(&path, (g_LogFlip++ & 1u) ? L"\\SystemRoot\\elish-gpu-kmd-b.log"
+                                                         : L"\\SystemRoot\\elish-gpu-kmd.log");
+    }
     InitializeObjectAttributes(&oa, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
     status = ZwCreateFile(&file, GENERIC_WRITE | SYNCHRONIZE, &oa, &io, NULL,
                           FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_OVERWRITE_IF,
@@ -123,7 +141,7 @@ static VOID EgLogWrite(VOID)
     if (NT_SUCCESS(status)) {
         ZwWriteFile(file, NULL, NULL, NULL, &io, text, used, NULL, NULL);
         ZwClose(file);
-        g_LogWritten = n;
+        g_LogWritten = total;
     }
     KeSetEvent(&g_LogLock, 0, FALSE);
     ExFreePoolWithTag(text, EG_TAG);
@@ -146,7 +164,7 @@ static VOID EgLogThread(PVOID context)
         // 0.5 s, then every second for 2 minutes (catch the steps before a boot crash), then 30 s.
         // W2b4: every second for the whole run (W2b2/W2b3 crashed > 2 min after boot, when
         // this was every 30 s, and the last events never reached the file).
-        wait.QuadPart = (pass == 0 ? -5000000LL : -10000000LL);
+        wait.QuadPart = (pass < 1800 ? -1000000LL : -10000000LL);   // G4b: 100 ms for 3 minutes
         KeWaitForSingleObject(&g_LogWake, Executive, KernelMode, FALSE, &wait);
         EgLogWrite();
     }
@@ -178,6 +196,27 @@ typedef struct _EG_HW {
     volatile ULONG64 *FbL2;
     PMDL FbL2Mdl;
     volatile LONG FbMapped;
+    // G2 (2026-12-08): batch completion waits on a high-resolution timer (callback sets WaitEvent)
+    // instead of stall-polling a CPU core for up to 12 ms.  Created at the first wait.
+    PEX_TIMER WaitTimer;
+    KEVENT WaitEvent;
+    BOOLEAN WaitTried;
+    ULONG64 WaitSpins, WaitSleeps;          // totals, logged now and then
+    // G3 (2026-12-09): measurement only.  GPU performance counters read by the CPU through MMIO
+    // (no packets added to the ring): CP_ALWAYS_ON_COUNTER (19.2 MHz), CP0 = GPU core clock
+    // cycles, CP1 = CP busy cycles, RBBM0 = GPU busy (RBBM status masked: the counter Linux
+    // devfreq uses), RBBM1 = VBIF (memory interface) busy, RBBM2 = UCHE busy.  Totals per
+    // 10 s window are logged by EgPerfWindow.
+    BOOLEAN PerfOn;
+    ULONG64 PerfBase[6];                    // counter values at the window start
+    ULONG64 PerfWinStart;                   // KeQueryInterruptTime at the window start
+    ULONG64 PerfQpcFreq;
+    ULONG PerfResets;                       // windows dropped: a counter went backwards
+    ULONG WinRuns, WinSleepRuns, WinFails;
+    ULONG64 WinRunQpc, WinMaxRunQpc;        // EgHwRun wall time (TLB flush .. marker seen)
+    ULONG64 WinBusyCyc, WinMaxBusyCyc;      // GPU busy cycles inside a batch (RBBM0 delta)
+    ULONG64 LoadStart, LoadRunQpc;          // G4: batch wall time per >= 200 ms, for the PEP's DDR vote
+    ULONG WinHist[6];                       // batches by busy cycles: <100k <250k <500k <1M <2M >=2M
 } EG_HW;
 
 // W2b: one submission waiting for the worker.  Root[] is the submitting process's level 1
@@ -237,6 +276,7 @@ typedef struct _EG_ADAPTER {
     PVOID DisplayThread;                    // referenced KTHREAD (copy + software vsync)
     volatile LONG DisplayStop;
     KEVENT DisplayWake;
+    PEX_TIMER DisplayTimer;                 // K1: high-resolution vsync wake-up
     // Primary snapshot written by SetVidPnSourceAddress (any IRQL, one writer): seqlock - odd
     // while being written.  Geometry is copied, the allocation may be destroyed later.
     volatile LONG PrimarySeq;
@@ -251,8 +291,17 @@ typedef struct _EG_ADAPTER {
     volatile LONG Visible;
     volatile LONG VsyncOn;                  // ControlInterrupt(CRTC_VSYNC)
     volatile LONG Committed;
+    volatile LONG DispRotation;             // R1: committed path rotation (D3DKMDT_VPPR_*, 0/1 = identity)
     DXGKARGCB_NOTIFY_INTERRUPT_DATA VsyncNotify;   // own buffer: the worker owns Notify
     volatile LONG Copies, CopyFails, Vsyncs;
+    // G3: worker-side window totals (see EG_HW.Perf*): dxgkrnl's view of the engine (time with a
+    // submitted, not yet completed packet: what Task Manager's GPU % is built from), time packets
+    // waited in our queue, preemptions, and the counters at the window start.
+    ULONG64 PerfLastDone;                   // interrupt time of the last completion reported
+    ULONG64 WinInflight, WinQueueWait;
+    ULONG WinCompleted, WinPreempts, WinDropped;
+    LONG WinSubmitBase, WinFlipBase, WinVsyncBase;
+    volatile LONG PreemptLogs;
 } EG_ADAPTER;
 
 typedef struct _EG_PROCESS {
@@ -292,6 +341,7 @@ typedef struct _EG_ALLOCATION {
     // D1b-4a: a runtime primary made by elishumd (struct elish_primary_info); its own pages are
     // never shown (the frame comes by escape), so the display copy skips it.
     BOOLEAN NoCopy;
+    ULONG Rotation;                         // R9: D3DDDI_ROTATION of the mode the primary was made for
 } EG_ALLOCATION;
 #define EG_ALLOC_MAGIC 0x434c4145u          // 'EALC'
 // D1b-3a: a handle dxgkrnl passes back is one of our allocations (kernel address + magic).
@@ -319,7 +369,8 @@ typedef struct _EG_STDALLOC {
 #define EG_FB_H             2560u
 #define EG_FB_PITCH         6400u
 #define EG_FB_SIZE          (EG_FB_PITCH * EG_FB_H)     // 0xFA0000
-#define EG_FB_HZ            60u
+static ULONG g_FbHz = 120u;                 // K1: Parameters\RefreshHz (60 / 120), read in DriverEntry
+#define EG_FB_HZ            g_FbHz
 
 typedef struct _EG_ADAPTERINFO {          // DXGKQAITYPE_UMDRIVERPRIVATE, for the future UMD
     ULONG Magic;                          // 'ELGP'
@@ -951,6 +1002,74 @@ static VOID EgHwSelfTest(EG_HW *hw)
 #define EG_MARK_VA          (EG_PEP_SCRATCH_VA + 0x200u)
 #define EG_MARK_INDEX       (0x200u / 4u)
 
+// ---- G3: performance counters (read only through MMIO by the CPU) ---------------------------
+// Register offsets: Mesa a6xx.xml / a6xx_perfcntrs.xml (A6XX variants).  RBBM_PERFCTR_CNTL = 1 and
+// RBBM_PERFCTR_GPU_BUSY_MASKED = ~0 are already written by the PEP (gpu_cp.c, as Linux hw_init).
+#define EG_CP_ALWAYS_ON     0x0980u         // 64-bit, 19.2 MHz
+#define EG_PERF_CP0         0x0400u         // RBBM_PERFCTR_CP(0), 64-bit
+#define EG_PERF_CP1         0x0402u
+#define EG_PERF_RBBM0       0x041Cu         // RBBM_PERFCTR_RBBM(0)
+#define EG_PERF_RBBM1       0x041Eu
+#define EG_PERF_RBBM2       0x0420u
+#define EG_CP_PERF_SEL0     0x08D0u         // CP_PERFCTR_CP_SEL(0)
+#define EG_RBBM_PERF_SEL0   0x0507u         // RBBM_PERFCTR_RBBM_SEL(0)
+#define EG_RBBM_PERFCTR_CNTL 0x0500u
+#define EG_PERF_WINDOW      300000000ull    // G4: 30 s (100 ns units; G3 10 s - the log ring kept only 80 s)
+
+static ULONG64 EgGpuRead64(EG_HW *hw, ULONG reg)
+{
+    ULONG hi, lo, hi2, n;
+
+    hi = EgGpuRead(hw, reg + 1u);
+    for (n = 0; n < 4; n++) {
+        lo = EgGpuRead(hw, reg);
+        hi2 = EgGpuRead(hw, reg + 1u);
+        if (hi2 == hi) {
+            break;
+        }
+        hi = hi2;
+    }
+    return ((ULONG64)hi << 32) | lo;
+}
+
+// v[0] always-on, v[1] gpu cycles, v[2] cp busy, v[3] gpu busy, v[4] vbif busy, v[5] uche busy
+static VOID EgPerfRead(EG_HW *hw, ULONG64 v[6])
+{
+    v[0] = EgGpuRead64(hw, EG_CP_ALWAYS_ON);
+    v[1] = EgGpuRead64(hw, EG_PERF_CP0);
+    v[2] = EgGpuRead64(hw, EG_PERF_CP1);
+    v[3] = EgGpuRead64(hw, EG_PERF_RBBM0);
+    v[4] = EgGpuRead64(hw, EG_PERF_RBBM1);
+    v[5] = EgGpuRead64(hw, EG_PERF_RBBM2);
+}
+
+static VOID EgPerfStart(EG_HW *hw)
+{
+    LARGE_INTEGER f;
+
+    hw->PerfOn = TRUE;
+    (VOID)KeQueryPerformanceCounter(&f);
+    hw->PerfQpcFreq = (ULONG64)f.QuadPart;
+    EgLog("perf: G3 counters, qpc frequency", hw->PerfQpcFreq);
+    EgLog("perf:   perfctr cntl (PEP wrote 1)", EgGpuRead(hw, EG_RBBM_PERFCTR_CNTL));
+    EgLog("perf:   cp sel 0 / 1 before", ((ULONG64)EgGpuRead(hw, EG_CP_PERF_SEL0) << 32) |
+                                         EgGpuRead(hw, EG_CP_PERF_SEL0 + 1u));
+    EgLog("perf:   rbbm sel 0 / 1 / 2 before", ((ULONG64)EgGpuRead(hw, EG_RBBM_PERF_SEL0) << 40) |
+                                              ((ULONG64)EgGpuRead(hw, EG_RBBM_PERF_SEL0 + 1u) << 20) |
+                                              EgGpuRead(hw, EG_RBBM_PERF_SEL0 + 2u));
+    EgGpuWrite(hw, EG_CP_PERF_SEL0, 0);             // PERF_CP_ALWAYS_COUNT: core clock cycles
+    EgGpuWrite(hw, EG_CP_PERF_SEL0 + 1u, 2);        // PERF_CP_BUSY_CYCLES
+    EgGpuWrite(hw, EG_RBBM_PERF_SEL0, 6);           // PERF_RBBM_STATUS_MASKED: GPU busy
+    EgGpuWrite(hw, EG_RBBM_PERF_SEL0 + 1u, 9);      // PERF_RBBM_VBIF_BUSY
+    EgGpuWrite(hw, EG_RBBM_PERF_SEL0 + 2u, 12);     // PERF_RBBM_UCHE_BUSY
+    KeMemoryBarrier();
+    EgPerfRead(hw, hw->PerfBase);
+    hw->PerfWinStart = KeQueryInterruptTime();
+    EgLog("perf:   always-on at start", hw->PerfBase[0]);
+    EgLog("perf:   gpu cycles at start", hw->PerfBase[1]);
+    EgLogFlushNow();
+}
+
 static VOID EgHwState(EG_HW *hw)
 {
     EgLog("  hw rptr", EgGpuRead(hw, EG_CP_RB_RPTR));
@@ -967,11 +1086,57 @@ static VOID EgHwState(EG_HW *hw)
 // command buffer runs as an indirect buffer.  Only one submission runs at a time, and the
 // GPU is idle whenever the tables change.  A batch that does not finish in 2 s marks the
 // hardware broken; later submissions are then completed in software again.
+// G2: high-resolution timer expiry (DISPATCH_LEVEL) wakes the batch wait in EgHwRun.
+_Function_class_(EXT_CALLBACK)
+static VOID EgWaitTimerCallback(PEX_TIMER timer, PVOID context)
+{
+    UNREFERENCED_PARAMETER(timer);
+    KeSetEvent(&((EG_HW *)context)->WaitEvent, 0, FALSE);
+}
+
+// G4: GPU load for the PEP (qcpep f525g4), which votes DDR bandwidth from it.  Permille of batch
+// wall time over windows of >= 200 ms, sent through the named callback object both drivers create.
+static PCALLBACK_OBJECT g_LoadCb;
+static BOOLEAN g_LoadTried;
+
+static VOID EgLoadReport(EG_HW *hw, ULONG64 qpc0, ULONG64 qpc1)
+{
+    ULONG64 pm;
+
+    hw->LoadRunQpc += qpc1 - qpc0;
+    if (hw->LoadStart == 0) {
+        hw->LoadStart = qpc0;
+    }
+    if (hw->PerfQpcFreq == 0 || qpc1 - hw->LoadStart < hw->PerfQpcFreq / 5u) {
+        return;
+    }
+    pm = hw->LoadRunQpc * 1000u / (qpc1 - hw->LoadStart);
+    hw->LoadStart = qpc1;
+    hw->LoadRunQpc = 0;
+    if (!g_LoadTried && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\Callback\\ElishGpuLoad");
+        OBJECT_ATTRIBUTES oa;
+        NTSTATUS st;
+
+        g_LoadTried = TRUE;
+        InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        st = ExCreateCallback(&g_LoadCb, &oa, TRUE, TRUE);
+        if (!NT_SUCCESS(st)) {
+            g_LoadCb = NULL;
+        }
+        EgLog("load: callback object for the pep ddr vote, status", (ULONG)st);
+    }
+    if (g_LoadCb != NULL) {
+        ExNotifyCallback(g_LoadCb, (PVOID)(ULONG_PTR)(pm > 1000u ? 1000u : pm), NULL);
+    }
+}
+
 static BOOLEAN EgHwRun(EG_HW *hw, const EG_SUBMIT *s)
 {
     LARGE_INTEGER ms1;
     ULONG i, seq;
     BOOLEAN talk = hw->Logged < 12;
+    ULONG64 busy0, qpc0, sleeps0;
 
     if (!hw->Attached || !hw->SelfTestOk || hw->Broken || !s->Virtual || !s->RootOk) {
         return FALSE;
@@ -986,6 +1151,13 @@ static BOOLEAN EgHwRun(EG_HW *hw, const EG_SUBMIT *s)
         hw->Broken = TRUE;
         return FALSE;
     }
+    // G3: GX is on (checked just above), so the counters can be read
+    if (!hw->PerfOn) {
+        EgPerfStart(hw);
+    }
+    busy0 = EgGpuRead64(hw, EG_PERF_RBBM0);
+    qpc0 = (ULONG64)KeQueryPerformanceCounter(NULL).QuadPart;
+    sleeps0 = hw->WaitSleeps;
     if (talk) {
         hw->Logged++;
         EgLog("hw run: va", s->Va);
@@ -1058,14 +1230,73 @@ static BOOLEAN EgHwRun(EG_HW *hw, const EG_SUBMIT *s)
     // than the 1 ms stall phase slept in KeDelayExecutionThread, whose 1 ms request ends on the next
     // timer tick (up to 15.6 ms).  Stall-poll in 25 us steps for up to 12 ms (desktop batches take
     // 1-5 ms on the GPU), only then sleep.  Same ~1.5 s total before the batch is given up.
-    for (i = 0; i < 1980 && hw->Scratch[EG_MARK_INDEX] != seq; i++) {
-        if (i < 480) {
-            KeStallExecutionProcessor(25);
-        } else {
-            KeDelayExecutionThread(KernelMode, FALSE, &ms1);
+    // G2 (2026-12-08): the 12 ms stall phase kept one core busy for as long as the GPU worked
+    // (desktop batches 1-5 ms each, several per frame).  Now: stall 300 us (short batches), then
+    // sleep in 250 us steps on a high-resolution timer; ~1.5 s total as before.  Without the
+    // timer (allocation failed): the D1b-6z9 loop.
+    if (!hw->WaitTried) {
+        hw->WaitTried = TRUE;
+        KeInitializeEvent(&hw->WaitEvent, SynchronizationEvent, FALSE);
+        hw->WaitTimer = ExAllocateTimer(EgWaitTimerCallback, hw, EX_TIMER_HIGH_RESOLUTION);
+        EgLog("hw wait: high resolution timer", (ULONG64)(ULONG_PTR)hw->WaitTimer);
+    }
+    if (hw->WaitTimer != NULL) {
+        ULONG64 deadline = KeQueryInterruptTime() + 15000000ull;
+        for (i = 0; hw->Scratch[EG_MARK_INDEX] != seq; i++) {
+            if (i < 12) {
+                KeStallExecutionProcessor(25);
+                hw->WaitSpins++;
+            } else {
+                KeClearEvent(&hw->WaitEvent);
+                ExSetTimer(hw->WaitTimer, -2500LL, 0, NULL);
+                (VOID)KeWaitForSingleObject(&hw->WaitEvent, Executive, KernelMode, FALSE, &ms1);
+                hw->WaitSleeps++;
+            }
+            if (KeQueryInterruptTime() > deadline) {
+                break;
+            }
+        }
+        if ((hw->Runs & 0x3FFFu) == 0) {
+            EgLog("hw wait: runs", hw->Runs);
+            EgLog("  stall steps", hw->WaitSpins);
+            EgLog("  timer sleeps", hw->WaitSleeps);
+        }
+    } else {
+        for (i = 0; i < 1980 && hw->Scratch[EG_MARK_INDEX] != seq; i++) {
+            if (i < 480) {
+                KeStallExecutionProcessor(25);
+            } else {
+                KeDelayExecutionThread(KernelMode, FALSE, &ms1);
+            }
         }
     }
     hw->Runs++;
+    {
+        // G3: per batch: wall time of the run, and GPU busy cycles in it (the GPU is idle
+        // before the run - one batch at a time - and after its marker)
+        ULONG64 qpc1 = (ULONG64)KeQueryPerformanceCounter(NULL).QuadPart;
+        ULONG64 busy1 = EgGpuRead64(hw, EG_PERF_RBBM0);
+        ULONG64 d = busy1 >= busy0 ? busy1 - busy0 : 0;
+        ULONG64 w = qpc1 - qpc0;
+
+        hw->WinRuns++;
+        if (hw->WaitSleeps != sleeps0) {
+            hw->WinSleepRuns++;
+        }
+        if (hw->Scratch[EG_MARK_INDEX] != seq) {
+            hw->WinFails++;
+        }
+        hw->WinRunQpc += w;
+        if (w > hw->WinMaxRunQpc) {
+            hw->WinMaxRunQpc = w;
+        }
+        hw->WinBusyCyc += d;
+        if (d > hw->WinMaxBusyCyc) {
+            hw->WinMaxBusyCyc = d;
+        }
+        hw->WinHist[d < 100000 ? 0 : d < 250000 ? 1 : d < 500000 ? 2 : d < 1000000 ? 3 : d < 2000000 ? 4 : 5]++;
+        EgLoadReport(hw, qpc0, qpc1);
+    }
     if (hw->Scratch[EG_MARK_INDEX] != seq) {
         EgLog("hw run: BATCH DID NOT FINISH, hardware path off; seq", seq);
         EgHwState(hw);
@@ -1175,6 +1406,18 @@ static VOID EgHwPoll(EG_ADAPTER *a)
     BOOLEAN talk, ready;
 
     hw->Polls++;
+    // B1: the PEP no longer powers the GPU AHB clock / CX domain at boot; a GPUCC read before
+    // gpu_boot.c has done it would hang the bus.  Wait (the 10 minute limit still applies).
+    if (!EgBootGpuccSafe()) {
+        if (hw->Polls == 1 || hw->Polls == 60) {
+            EgLog("hw: waiting for the GPU power-up (gpu_boot)", hw->Polls);
+        }
+        if (hw->Polls >= 600) {
+            EgLog("hw: GPU never powered up, giving up", hw->Polls);
+            hw->Done = TRUE;
+        }
+        return;
+    }
     if (hw->Gpucc == NULL) {
         PHYSICAL_ADDRESS pa;
 
@@ -1240,9 +1483,8 @@ static BOOLEAN EgSyncNotify(PVOID context)
     // of the scheduler callback state (FDO extension + 0xF50, DeviceHandle + 0x40 = extension;
     // DpiGetSchedulerCallbackState) is set.
     if (n <= 12) {
-        PUCHAR ext = *(PUCHAR *)((PUCHAR)a->Dxgk.DeviceHandle + 0x40);
+        // G1: no read of dxgkrnl's FDO extension (+0xF50 is 22621 only; BSOD risk on 26100+).
         EgLog("isr-sync: irql", KeGetCurrentIrql());
-        EgLog("isr-sync: scheduler callback state", ext != NULL ? *(volatile LONG *)(ext + 0xF50) : 0xDEAD);
         EgLog("isr-sync: interrupt type", a->Notify.InterruptType);
         EgLog("isr-sync: fence", a->Notify.DmaCompleted.SubmissionFenceId);
     }
@@ -1308,7 +1550,7 @@ static VOID EgNotifyCompleted(EG_ADAPTER *a, UINT fence)
 // reset: dxgkrnl resubmits or aborts those fences itself.  W2b2 bugchecked 0x119 2-3 min
 // after boot (the test client's time) - most likely by reporting DMA_COMPLETED for fences
 // already aborted by ResetEngine or covered by a DMA_PREEMPTED.
-static VOID EgDropQueue(EG_ADAPTER *a, const CHAR *why)
+static ULONG EgDropQueue(EG_ADAPTER *a, const CHAR *why, BOOLEAN log)
 {
     KIRQL irql;
     ULONG n;
@@ -1324,7 +1566,87 @@ static VOID EgDropQueue(EG_ADAPTER *a, const CHAR *why)
         a->QueueHead++;
     }
     KeReleaseSpinLock(&a->QueueLock, irql);
-    EgLog(why, n);
+    if (log) {
+        EgLog(why, n);
+    }
+    return n;
+}
+
+// G3: every 10 s (checked after each batch, worker thread): the window's counter deltas and
+// worker totals.  Units in the log: permille of the window / of GPU cycles, kHz, microseconds.
+static ULONG64 EgPm(ULONG64 part, ULONG64 whole)
+{
+    return whole != 0 ? (part * 1000u) / whole : 0;
+}
+
+static VOID EgPerfWindow(EG_ADAPTER *a)
+{
+    EG_HW *hw = &a->Hw;
+    ULONG64 now = KeQueryInterruptTime(), win, v[6], d[6], khz, qf;
+    ULONG k;
+    BOOLEAN back = FALSE;
+    LONG subs, flips, vs;
+
+    if (!hw->PerfOn || now - hw->PerfWinStart < EG_PERF_WINDOW) {
+        return;
+    }
+    if ((READ_REGISTER_ULONG((volatile ULONG *)(hw->Gpucc + EG_GX_GDSCR)) & 0x80000000u) == 0) {
+        return;                             // GX off: try after the next batch
+    }
+    win = now - hw->PerfWinStart;
+    EgPerfRead(hw, v);
+    for (k = 0; k < 6; k++) {
+        if (v[k] < hw->PerfBase[k]) {
+            back = TRUE;
+        }
+        d[k] = v[k] - hw->PerfBase[k];
+    }
+    subs = a->Submissions;
+    flips = a->Flips;
+    vs = a->Vsyncs;
+    qf = hw->PerfQpcFreq != 0 ? hw->PerfQpcFreq : 1;
+    if (back) {
+        hw->PerfResets++;
+        EgLog("perf: counter went backwards (gpu reset / collapse?), window dropped", hw->PerfResets);
+    } else {
+        khz = d[0] != 0 ? (d[1] * 19200u) / d[0] : 0;
+        EgLog("perf: ---- window ms", win / 10000u);
+        EgLog("perf: gpu clock khz (cycles / always-on)", khz);
+        EgLog("perf: gpu cycles per ms of window (avg khz incl. clock-off time)", d[1] * 10000u / win);
+        EgLog("perf: gpu busy permille of cycles (rbbm status masked)", EgPm(d[3], d[1]));
+        EgLog("perf: cp busy permille of cycles", EgPm(d[2], d[1]));
+        EgLog("perf: vbif (memory) busy permille of cycles", EgPm(d[4], d[1]));
+        EgLog("perf: uche busy permille of cycles", EgPm(d[5], d[1]));
+        EgLog("perf: always-on ticks permille of window (19.2 MHz check)", EgPm(d[0] * 25u / 48u, win));
+        EgLog("perf: dxgkrnl in-flight permille of window (task manager basis)", EgPm(a->WinInflight, win));
+        EgLog("perf: queue wait permille of window", EgPm(a->WinQueueWait, win));
+        EgLog("perf: batches / with timer sleeps / not finished",
+              ((ULONG64)hw->WinRuns << 40) | ((ULONG64)hw->WinSleepRuns << 20) | hw->WinFails);
+        EgLog("perf: batch wall permille of window (EgHwRun)", EgPm(hw->WinRunQpc * 10000000u / qf, win));
+        EgLog("perf: batch wall avg us", hw->WinRuns ? hw->WinRunQpc * 1000000u / qf / hw->WinRuns : 0);
+        EgLog("perf: batch wall max us", hw->WinMaxRunQpc * 1000000u / qf);
+        EgLog("perf: batch gpu busy avg us", (hw->WinRuns && khz) ? hw->WinBusyCyc * 1000u / khz / hw->WinRuns : 0);
+        EgLog("perf: batch gpu busy max us", khz ? hw->WinMaxBusyCyc * 1000u / khz : 0);
+        EgLog("perf: busy-cycle hist <100k / <250k / <500k",
+              ((ULONG64)hw->WinHist[0] << 40) | ((ULONG64)hw->WinHist[1] << 20) | hw->WinHist[2]);
+        EgLog("perf: busy-cycle hist <1M / <2M / >=2M",
+              ((ULONG64)hw->WinHist[3] << 40) | ((ULONG64)hw->WinHist[4] << 20) | hw->WinHist[5]);
+        EgLog("perf: submits / completed / preempts",
+              ((ULONG64)(ULONG)(subs - a->WinSubmitBase) << 40) | ((ULONG64)a->WinCompleted << 20) | a->WinPreempts);
+        EgLog("perf: dropped by preempt / flips / vsyncs",
+              ((ULONG64)a->WinDropped << 40) | ((ULONG64)(ULONG)(flips - a->WinFlipBase) << 20) |
+              (ULONG)(vs - a->WinVsyncBase));
+    }
+    RtlCopyMemory(hw->PerfBase, v, sizeof(v));
+    hw->PerfWinStart = now;
+    hw->WinRuns = hw->WinSleepRuns = hw->WinFails = 0;
+    hw->WinRunQpc = hw->WinMaxRunQpc = hw->WinBusyCyc = hw->WinMaxBusyCyc = 0;
+    RtlZeroMemory(hw->WinHist, sizeof(hw->WinHist));
+    a->WinInflight = a->WinQueueWait = 0;
+    a->WinCompleted = a->WinPreempts = a->WinDropped = 0;
+    a->WinSubmitBase = subs;
+    a->WinFlipBase = flips;
+    a->WinVsyncBase = vs;
 }
 
 static VOID EgCompleteOnce(EG_ADAPTER *a)
@@ -1332,7 +1654,7 @@ static VOID EgCompleteOnce(EG_ADAPTER *a)
     BOOLEAN talk;
 
     for (;;) {
-        EG_SUBMIT s;
+        EG_SUBMIT s = { 0 };                // G3: zeroed (C4701 on s.Time)
         KIRQL irql;
         BOOLEAN have = FALSE, onGpu;
         LONG epoch = a->Epoch;
@@ -1340,11 +1662,15 @@ static VOID EgCompleteOnce(EG_ADAPTER *a)
 
         if (epoch != a->SeenEpoch) {        // ResetEngine / ResetFromTimeout happened
             a->SeenEpoch = epoch;
-            EgDropQueue(a, "engine reset: queued submissions dropped");
+            (VOID)EgDropQueue(a, "engine reset: queued submissions dropped", TRUE);
         }
         if (preempt != 0) {
             // Everything up to LastCompletedFence is done; the rest is dxgkrnl's again.
-            EgDropQueue(a, "preempt: queued submissions dropped");
+            // G3: only the first 16 preemptions are logged (G2 log: ~5 a second, the ring and the
+            // once-a-second log rewrite were busy with them); the window totals count all.
+            BOOLEAN plog = InterlockedIncrement(&a->PreemptLogs) <= 16;
+            a->WinDropped += EgDropQueue(a, "preempt: queued submissions dropped", plog);
+            a->WinPreempts++;
             RtlZeroMemory(&a->Notify, sizeof(a->Notify));
             a->Notify.InterruptType = DXGK_INTERRUPT_DMA_PREEMPTED;
             a->Notify.DmaPreempted.PreemptionFenceId = (UINT)preempt;
@@ -1352,8 +1678,10 @@ static VOID EgCompleteOnce(EG_ADAPTER *a)
             a->Notify.DmaPreempted.NodeOrdinal = 0;
             a->Notify.DmaPreempted.EngineOrdinal = 0;
             EgSync(a);
-            EgLog("preempt answered, fence", (ULONG)preempt);
-            EgLog("  last completed", (ULONG)a->LastCompletedFence);
+            if (plog) {
+                EgLog("preempt answered, fence", (ULONG)preempt);
+                EgLog("  last completed", (ULONG)a->LastCompletedFence);
+            }
             continue;
         }
         KeAcquireSpinLock(&a->QueueLock, &irql);
@@ -1366,7 +1694,12 @@ static VOID EgCompleteOnce(EG_ADAPTER *a)
         if (!have) {
             break;
         }
+        {
+            ULONG64 t0 = KeQueryInterruptTime();     // G3: time the packet waited in our queue
+            a->WinQueueWait += t0 > s.Time ? t0 - s.Time : 0;
+        }
         onGpu = EgHwRun(&a->Hw, &s);
+        EgPerfWindow(a);                    // G3: every 10 s
         if (s.Ibs != NULL) {                // W3: the IB list is done with
             ExFreePoolWithTag(s.Ibs, EG_TAG);
             s.Ibs = NULL;
@@ -1395,6 +1728,15 @@ static VOID EgCompleteOnce(EG_ADAPTER *a)
             EgLog(onGpu ? "complete: ran on the GPU, fence" : "complete: software only, fence", s.Fence);
         }
         EgNotifyCompleted(a, s.Fence);
+        {
+            // G3: dxgkrnl sees the packet running from its submit to this completion; packets run
+            // one after another, so the union of those intervals is the sum of the non-overlapping parts.
+            ULONG64 t1 = KeQueryInterruptTime();
+            ULONG64 from = s.Time > a->PerfLastDone ? s.Time : a->PerfLastDone;
+            a->WinInflight += t1 > from ? t1 - from : 0;
+            a->PerfLastDone = t1;
+            a->WinCompleted++;
+        }
         if (talk) {
             EgLogFlushNow();
         }
@@ -1444,6 +1786,11 @@ static VOID EgStopWorker(EG_ADAPTER *a)
         a->WorkerThread = NULL;
         EgLog("worker joined", 1);
     }
+    if (a->Hw.WaitTimer != NULL) {          // G2: nothing waits on it once the worker is gone
+        ExDeleteTimer(a->Hw.WaitTimer, TRUE, TRUE, NULL);
+        a->Hw.WaitTimer = NULL;
+    }
+    a->Hw.WaitTried = FALSE;
 }
 
 static VOID EgQueueSubmit(EG_ADAPTER *a, const EG_SUBMIT *s)
@@ -1540,6 +1887,40 @@ static ULONG64 EgEncodePte(EG_ADAPTER *a, const DXGK_PTE *p, UINT level)
 // the revert job clears DisplayEnable and re-enables GPU0.
 // (g_DisplayEnable is defined above EgHwMapFb.)
 
+// K1: Parameters\RefreshHz (REG_DWORD 60 or 120); anything else = 120 (the panel's real rate).
+static ULONG EgReadRefreshHz(PUNICODE_STRING registry)
+{
+    WCHAR buf[300];
+    UNICODE_STRING path;
+    RTL_QUERY_REGISTRY_TABLE q[2];
+    ULONG value = 0;
+    NTSTATUS st;
+
+    if (registry == NULL || registry->Buffer == NULL ||
+        registry->Length + 32u * sizeof(WCHAR) > sizeof(buf)) {
+        return 120u;
+    }
+    RtlInitEmptyUnicodeString(&path, buf, sizeof(buf));
+    RtlCopyUnicodeString(&path, registry);
+    if (!NT_SUCCESS(RtlAppendUnicodeToString(&path, L"\\Parameters")) ||
+        path.Length + sizeof(WCHAR) > path.MaximumLength) {
+        return 120u;
+    }
+    buf[path.Length / sizeof(WCHAR)] = L'\0';
+    RtlZeroMemory(q, sizeof(q));
+    q[0].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_REQUIRED | RTL_QUERY_REGISTRY_TYPECHECK;
+    q[0].Name = L"RefreshHz";
+    q[0].EntryContext = &value;
+    q[0].DefaultType = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_NONE;
+    st = RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, buf, q, NULL, NULL);
+    EgLog("disp: registry RefreshHz status", (ULONG)st);
+    if (!NT_SUCCESS(st) || (value != 60u && value != 120u)) {
+        value = 120u;
+    }
+    EgLog("disp: refresh Hz", value);
+    return value;
+}
+
 static ULONG EgReadDisplayEnable(PUNICODE_STRING registry)
 {
     WCHAR buf[300];
@@ -1629,6 +2010,92 @@ static BOOLEAN EgPrimarySnapshot(EG_ADAPTER *a, UINT *seg, LONGLONG *addr, ULONG
     return FALSE;
 }
 
+// R1 (2026-12-06, landscape): the panel is native portrait (EG_FB_W x EG_FB_H) and the DPU cannot
+// rotate by 90 degrees, so a rotated VidPN path is rotated by the CPU on its way into the framebuffer.
+// Values are the path's D3DKMDT_VPPR_* (clockwise, like DISPLAYCONFIG_ROTATION); 90 / 270 have a
+// landscape desktop (EG_FB_H x EG_FB_W).
+static __forceinline ULONG EgRot(const EG_ADAPTER *a)
+{
+    LONG r = a->DispRotation;
+    return (r == D3DKMDT_VPPR_ROTATE90 || r == D3DKMDT_VPPR_ROTATE180 || r == D3DKMDT_VPPR_ROTATE270)
+               ? (ULONG)r : (ULONG)D3DKMDT_VPPR_IDENTITY;
+}
+
+static __forceinline BOOLEAN EgRotSwaps(ULONG r)
+{
+    return r == D3DKMDT_VPPR_ROTATE90 || r == D3DKMDT_VPPR_ROTATE270;
+}
+
+// Rotation to apply to a frame of `width` pixels: a portrait-wide frame while a 90 / 270 path is
+// committed is already in panel orientation (pre-rotated by DWM, or a frame from before the switch).
+static __forceinline ULONG EgRotFor(const EG_ADAPTER *a, ULONG width)
+{
+    ULONG r = EgRot(a);
+    return (EgRotSwaps(r) && width == EG_FB_W) ? (ULONG)D3DKMDT_VPPR_IDENTITY : r;
+}
+
+// Desktop rectangle (dx, dy, w, h) -> framebuffer, rotated.  `s0` = the source pixel of desktop
+// point (dx, dy), source rows `pitch` bytes apart; the caller makes sure every source pixel of the
+// clipped rectangle can be read (and catches faults for user memory).  Framebuffer writes go along
+// its rows (write-combined); the source is read with a stride (cached memory).
+static VOID EgRotCopy(EG_ADAPTER *a, ULONG rot, const UCHAR *s0, SIZE_T pitch,
+                      ULONG dx, ULONG dy, ULONG w, ULONG h, BOOLEAN rgba)
+{
+    const ULONG ws = EgRotSwaps(rot) ? EG_FB_H : EG_FB_W;
+    const ULONG hs = EgRotSwaps(rot) ? EG_FB_W : EG_FB_H;
+    ULONG dx0, dy0, dw, dh, px, py;
+
+    if (a->Fb == NULL || dx >= ws || dy >= hs || w == 0 || h == 0) {
+        return;
+    }
+    if (w > ws - dx) {
+        w = ws - dx;
+    }
+    if (h > hs - dy) {
+        h = hs - dy;
+    }
+    switch (rot) {
+    case D3DKMDT_VPPR_ROTATE90:  dx0 = hs - dy - h; dy0 = dx;          dw = h; dh = w; break;
+    case D3DKMDT_VPPR_ROTATE180: dx0 = ws - dx - w; dy0 = hs - dy - h; dw = w; dh = h; break;
+    case D3DKMDT_VPPR_ROTATE270: dx0 = dy;          dy0 = ws - dx - w; dw = h; dh = w; break;
+    default:                     dx0 = dx;          dy0 = dy;          dw = w; dh = h; break;
+    }
+    for (py = dy0; py < dy0 + dh && a->SystemDisplay == 0; py++) {
+        ULONG *d = (ULONG *)((PUCHAR)a->Fb + (SIZE_T)py * EG_FB_PITCH) + dx0;
+        const UCHAR *s;
+        LONG_PTR step;
+        switch (rot) {
+        case D3DKMDT_VPPR_ROTATE90:      // panel (px, py) = desktop (py, hs - 1 - px)
+            s = s0 + (SIZE_T)(h - 1) * pitch + (SIZE_T)(py - dx) * 4u;
+            step = -(LONG_PTR)pitch;
+            break;
+        case D3DKMDT_VPPR_ROTATE180:     // panel (px, py) = desktop (ws - 1 - px, hs - 1 - py)
+            s = s0 + (SIZE_T)(hs - 1 - py - dy) * pitch + (SIZE_T)(w - 1) * 4u;
+            step = -4;
+            break;
+        case D3DKMDT_VPPR_ROTATE270:     // panel (px, py) = desktop (ws - 1 - py, px)
+            s = s0 + (SIZE_T)(ws - 1 - py - dx) * 4u;
+            step = (LONG_PTR)pitch;
+            break;
+        default:
+            s = s0 + (SIZE_T)(py - dy) * pitch;
+            step = 4;
+            break;
+        }
+        if (rot == D3DKMDT_VPPR_IDENTITY && !rgba) {
+            RtlCopyMemory(d, s, (SIZE_T)dw * 4u);
+            continue;
+        }
+        for (px = 0; px < dw; px++, s += step) {
+            ULONG v = *(const ULONG UNALIGNED *)s;
+            if (rgba) {
+                v = (v & 0xFF00FF00u) | ((v & 0xFFu) << 16) | ((v >> 16) & 0xFFu);   // RGBA -> BGRX
+            }
+            d[px] = v;
+        }
+    }
+}
+
 // D1b-3a: copy a rectangle of a 32 bpp surface that lives in the aperture segment (offset
 // `addr`, row pitch `pitch`, `size` bytes, 0 = unknown) into the framebuffer at (dx, dy).
 // Only the pages of the rows touched are mapped (write-combined, from the aperture map kept by
@@ -1645,17 +2112,21 @@ static BOOLEAN EgApertureToFb(EG_ADAPTER *a, LONGLONG addr, ULONG pitch, ULONG64
     if (a->Fb == NULL || g_Aperture == NULL || addr < 0 || (addr & (PAGE_SIZE - 1)) != 0 || w == 0 || h == 0) {
         return FALSE;
     }
+    const ULONG rot = EgRot(a);             // R1: desktop coordinates are rotated
+    const ULONG ws = EgRotSwaps(rot) ? EG_FB_H : EG_FB_W;
+    const ULONG hs = EgRotSwaps(rot) ? EG_FB_W : EG_FB_H;
+
     if (pitch == 0) {
         pitch = EG_FB_PITCH;
     }
-    if (dx >= EG_FB_W || dy >= EG_FB_H) {
+    if (dx >= ws || dy >= hs) {
         return FALSE;
     }
-    if (w > EG_FB_W - dx) {
-        w = EG_FB_W - dx;
+    if (w > ws - dx) {
+        w = ws - dx;
     }
-    if (h > EG_FB_H - dy) {
-        h = EG_FB_H - dy;
+    if (h > hs - dy) {
+        h = hs - dy;
     }
     rowBytes = w * 4u;
     if ((ULONG64)sx * 4u + rowBytes > pitch) {
@@ -1700,9 +2171,13 @@ static BOOLEAN EgApertureToFb(EG_ADAPTER *a, LONGLONG addr, ULONG pitch, ULONG64
     // va maps page `first`; the source byte at aperture offset X is va[X - first * PAGE_SIZE].
     {
         ULONG64 base = (ULONG64)addr + start - ((ULONG64)first << PAGE_SHIFT);
-        for (i = 0; i < h && a->SystemDisplay == 0; i++) {
-            RtlCopyMemory((PUCHAR)a->Fb + (SIZE_T)(dy + i) * EG_FB_PITCH + (SIZE_T)dx * 4u,
-                          va + base + (SIZE_T)i * pitch, rowBytes);
+        if (rot != D3DKMDT_VPPR_IDENTITY) {
+            EgRotCopy(a, rot, va + base, pitch, dx, dy, w, h, FALSE);
+        } else {
+            for (i = 0; i < h && a->SystemDisplay == 0; i++) {
+                RtlCopyMemory((PUCHAR)a->Fb + (SIZE_T)(dy + i) * EG_FB_PITCH + (SIZE_T)dx * 4u,
+                              va + base + (SIZE_T)i * pitch, rowBytes);
+            }
         }
     }
     MmUnmapLockedPages(va, mdl);
@@ -1747,11 +2222,14 @@ static BOOLEAN EgDisplayCopy(EG_ADAPTER *a, LONG *seqOut)
     if (pitch == 0) {
         pitch = EG_FB_PITCH;
     }
-    rowBytes = (width != 0 && width * 4u < EG_FB_PITCH) ? width * 4u : EG_FB_PITCH;
+    const ULONG rot = EgRotFor(a, width);   // R1
+    const ULONG ws = EgRotSwaps(rot) ? EG_FB_H : EG_FB_W;
+    const ULONG hs = EgRotSwaps(rot) ? EG_FB_W : EG_FB_H;
+    rowBytes = (width != 0 && width < ws) ? width * 4u : ws * 4u;
     if (rowBytes > pitch) {
-        rowBytes = pitch;
+        rowBytes = pitch & ~3u;
     }
-    rows = (height != 0 && height < EG_FB_H) ? height : EG_FB_H;
+    rows = (height != 0 && height < hs) ? height : hs;
     need = (ULONG64)pitch * (rows - 1) + rowBytes;
     if (size != 0 && need > size) {
         rows = (ULONG)(size / pitch);
@@ -1790,8 +2268,12 @@ static BOOLEAN EgDisplayCopy(EG_ADAPTER *a, LONG *seqOut)
         return FALSE;
     }
     EgFbFront0();                           // D1b-6b
-    for (i = 0; i < rows && a->SystemDisplay == 0; i++) {
-        RtlCopyMemory((PUCHAR)a->Fb + (SIZE_T)i * EG_FB_PITCH, va + (SIZE_T)i * pitch, rowBytes);
+    if (rot != D3DKMDT_VPPR_IDENTITY) {
+        EgRotCopy(a, rot, va, pitch, 0, 0, rowBytes / 4u, rows, FALSE);
+    } else {
+        for (i = 0; i < rows && a->SystemDisplay == 0; i++) {
+            RtlCopyMemory((PUCHAR)a->Fb + (SIZE_T)i * EG_FB_PITCH, va + (SIZE_T)i * pitch, rowBytes);
+        }
     }
     MmUnmapLockedPages(va, mdl);
     // The pages were never probed/locked by us (dxgkrnl owns them): drop the flag we set so
@@ -1806,8 +2288,16 @@ static BOOLEAN EgDisplayCopy(EG_ADAPTER *a, LONG *seqOut)
     return TRUE;
 }
 
+// K1: wakes the display thread at the next software vsync (DISPATCH_LEVEL).
+_Function_class_(EXT_CALLBACK)
+static VOID EgDisplayTimerCallback(PEX_TIMER timer, PVOID context)
+{
+    UNREFERENCED_PARAMETER(timer);
+    KeSetEvent(&((EG_ADAPTER *)context)->DisplayWake, 0, FALSE);
+}
+
 // Copies the primary after every flip (and every 0.5 s, for CPU writes into the primary) and
-// raises the 60 Hz software vsync while dxgkrnl has CRTC_VSYNC enabled.
+// raises the software vsync (g_FbHz, K1) while dxgkrnl has CRTC_VSYNC enabled.
 static VOID EgDisplayThread(PVOID context)
 {
     EG_ADAPTER *a = (EG_ADAPTER *)context;
@@ -1815,13 +2305,26 @@ static VOID EgDisplayThread(PVOID context)
     const ULONG64 frame = 10000000ull / EG_FB_HZ;      // 100 ns units
 
     EgLog("disp: thread start", 1);
+    a->DisplayTimer = ExAllocateTimer(EgDisplayTimerCallback, a, EX_TIMER_HIGH_RESOLUTION);
+    EgLog("disp: vsync Hz / high resolution timer", ((ULONG64)EG_FB_HZ << 32) | (a->DisplayTimer != NULL));
     EgLogFlushNow();
     while (a->DisplayStop == 0) {
         LARGE_INTEGER wait;
         ULONG64 now;
         LONG seq = a->PrimarySeq;
 
-        wait.QuadPart = -(LONGLONG)(frame / 4u);       // ~4 ms ticks
+        if (a->DisplayTimer != NULL) {
+            // K1: wake exactly at the next vsync; the timed wait is only a fallback
+            ULONG64 t0 = KeQueryInterruptTime();
+            LONGLONG due = (nextVsync > t0) ? (LONGLONG)(nextVsync - t0) : 1000;
+            if (due < 1000) {
+                due = 1000;                            // >= 0.1 ms
+            }
+            ExSetTimer(a->DisplayTimer, -due, 0, NULL);
+            wait.QuadPart = -(LONGLONG)(frame * 2u);
+        } else {
+            wait.QuadPart = -(LONGLONG)(frame / 4u);   // old ~2-4 ms ticks
+        }
         KeWaitForSingleObject(&a->DisplayWake, Executive, KernelMode, FALSE, &wait);
         if (a->DisplayStop != 0) {
             break;
@@ -1850,6 +2353,10 @@ static VOID EgDisplayThread(PVOID context)
             EgLog("disp:   flips (primary seq / 2)", (ULONG)a->PrimarySeq / 2u);
             EgLog("disp:   flips (calls) / umd primary shown", ((ULONG64)(ULONG)a->Flips << 32) | (ULONG)a->PrimaryNoCopy);
         }
+    }
+    if (a->DisplayTimer != NULL) {
+        ExDeleteTimer(a->DisplayTimer, TRUE, TRUE, NULL);
+        a->DisplayTimer = NULL;
     }
     EgLog("disp: thread exit", 1);
     PsTerminateSystemThread(STATUS_SUCCESS);
@@ -1914,22 +2421,35 @@ static VOID EgFillSignal(D3DKMDT_VIDEO_SIGNAL_INFO *s)
     s->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
 }
 
-static BOOLEAN EgSourcePinned(const DXGK_VIDPN_INTERFACE *vi, D3DKMDT_HVIDPN vidpn,
-                              D3DDDI_VIDEO_PRESENT_SOURCE_ID src)
+// R1: *landscape (optional) = the pinned source mode is wider than tall.
+static BOOLEAN EgSourcePinnedEx(const DXGK_VIDPN_INTERFACE *vi, D3DKMDT_HVIDPN vidpn,
+                                D3DDDI_VIDEO_PRESENT_SOURCE_ID src, BOOLEAN *landscape)
 {
     D3DKMDT_HVIDPNSOURCEMODESET hs;
     const DXGK_VIDPNSOURCEMODESET_INTERFACE *si;
     const D3DKMDT_VIDPN_SOURCE_MODE *pin = NULL;
 
+    if (landscape != NULL) {
+        *landscape = FALSE;
+    }
     if (!NT_SUCCESS(vi->pfnAcquireSourceModeSet(vidpn, src, &hs, &si))) {
         return FALSE;
     }
     (VOID)si->pfnAcquirePinnedModeInfo(hs, &pin);
     if (pin != NULL) {
+        if (landscape != NULL && pin->Type == D3DKMDT_RMT_GRAPHICS) {
+            *landscape = pin->Format.Graphics.PrimSurfSize.cx > pin->Format.Graphics.PrimSurfSize.cy;
+        }
         si->pfnReleaseModeInfo(hs, pin);
     }
     vi->pfnReleaseSourceModeSet(vidpn, hs);
     return pin != NULL;
+}
+
+static BOOLEAN EgSourcePinned(const DXGK_VIDPN_INTERFACE *vi, D3DKMDT_HVIDPN vidpn,
+                              D3DDDI_VIDEO_PRESENT_SOURCE_ID src)
+{
+    return EgSourcePinnedEx(vi, vidpn, src, NULL);
 }
 
 static BOOLEAN EgTargetPinned(const DXGK_VIDPN_INTERFACE *vi, D3DKMDT_HVIDPN vidpn,
@@ -1950,36 +2470,46 @@ static BOOLEAN EgTargetPinned(const DXGK_VIDPN_INTERFACE *vi, D3DKMDT_HVIDPN vid
     return pin != NULL;
 }
 
+// R1: landscape = the desktop of a 90 / 270 degree path (EG_FB_H x EG_FB_W, rotated by EgRotCopy).
+// R4: `modes` bit 0 = portrait, bit 1 = landscape (R3 offered only one, and Settings failed with
+// "cannot save" choosing landscape: the 2560x1600 source mode was never in a set it could pick from).
 static NTSTATUS EgAssignSourceMode(const DXGK_VIDPN_INTERFACE *vi, D3DKMDT_HVIDPN vidpn,
-                                   D3DDDI_VIDEO_PRESENT_SOURCE_ID src)
+                                   D3DDDI_VIDEO_PRESENT_SOURCE_ID src, ULONG modes)
 {
     D3DKMDT_HVIDPNSOURCEMODESET hs;
     const DXGK_VIDPNSOURCEMODESET_INTERFACE *si;
     D3DKMDT_VIDPN_SOURCE_MODE *m;
     NTSTATUS st;
+    ULONG k;
 
     st = vi->pfnCreateNewSourceModeSet(vidpn, src, &hs, &si);
     if (!NT_SUCCESS(st)) {
         return st;
     }
-    st = si->pfnCreateNewModeInfo(hs, &m);
-    if (!NT_SUCCESS(st)) {
-        vi->pfnReleaseSourceModeSet(vidpn, hs);
-        return st;
-    }
-    m->Type = D3DKMDT_RMT_GRAPHICS;
-    m->Format.Graphics.PrimSurfSize.cx = EG_FB_W;
-    m->Format.Graphics.PrimSurfSize.cy = EG_FB_H;
-    m->Format.Graphics.VisibleRegionSize = m->Format.Graphics.PrimSurfSize;
-    m->Format.Graphics.Stride = EG_FB_PITCH;
-    m->Format.Graphics.PixelFormat = D3DDDIFMT_A8R8G8B8;
-    m->Format.Graphics.ColorBasis = D3DKMDT_CB_SRGB;
-    m->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
-    st = si->pfnAddMode(hs, m);
-    if (!NT_SUCCESS(st)) {
-        si->pfnReleaseModeInfo(hs, m);
-        vi->pfnReleaseSourceModeSet(vidpn, hs);
-        return st;
+    for (k = 0; k < 2; k++) {
+        BOOLEAN landscape = (k == 1);
+        if ((modes & (1u << k)) == 0) {
+            continue;
+        }
+        st = si->pfnCreateNewModeInfo(hs, &m);
+        if (!NT_SUCCESS(st)) {
+            vi->pfnReleaseSourceModeSet(vidpn, hs);
+            return st;
+        }
+        m->Type = D3DKMDT_RMT_GRAPHICS;
+        m->Format.Graphics.PrimSurfSize.cx = landscape ? EG_FB_H : EG_FB_W;
+        m->Format.Graphics.PrimSurfSize.cy = landscape ? EG_FB_W : EG_FB_H;
+        m->Format.Graphics.VisibleRegionSize = m->Format.Graphics.PrimSurfSize;
+        m->Format.Graphics.Stride = landscape ? EG_FB_H * 4u : EG_FB_PITCH;
+        m->Format.Graphics.PixelFormat = D3DDDIFMT_A8R8G8B8;
+        m->Format.Graphics.ColorBasis = D3DKMDT_CB_SRGB;
+        m->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
+        st = si->pfnAddMode(hs, m);
+        if (!NT_SUCCESS(st)) {
+            si->pfnReleaseModeInfo(hs, m);
+            vi->pfnReleaseSourceModeSet(vidpn, hs);
+            return st;
+        }
     }
     st = vi->pfnAssignSourceModeSet(vidpn, src, hs);
     if (!NT_SUCCESS(st)) {
@@ -2043,6 +2573,27 @@ static NTSTATUS APIENTRY EgIsSupportedVidPn(HANDLE hAdapter, DXGKARG_ISSUPPORTED
     while (st == STATUS_SUCCESS && path != NULL) {
         if (path->VidPnSourceId != 0 || path->VidPnTargetId != 0) {
             p->IsVidPnSupported = FALSE;
+        } else {
+            // R1: a pinned source mode must fit a pinned rotation (landscape <=> 90 / 270)
+            D3DKMDT_VIDPN_PRESENT_PATH_ROTATION rot = path->ContentTransformation.Rotation;
+            BOOLEAN land = FALSE;
+            if ((rot == D3DKMDT_VPPR_IDENTITY || rot == D3DKMDT_VPPR_ROTATE90 ||
+                 rot == D3DKMDT_VPPR_ROTATE180 || rot == D3DKMDT_VPPR_ROTATE270) &&
+                EgSourcePinnedEx(vi, p->hDesiredVidPn, 0, &land) && land) {
+                // R8: the source mode keeps the panel shape (1600x2560) whatever the rotation - Windows
+                // asked for 270 with a portrait source (R7 log: verdict 0 there = "cannot save"), and the
+                // saved R5 config was Rotation 4 + PrimSurfSize 1600x2560.  Only a landscape source is wrong.
+                p->IsVidPnSupported = FALSE;
+            }
+            // R7: rotations allowed again (R6 rejected them); dwm pre-rotates (elishumd refuses NONPREROTATED)
+
+            {
+                static volatile LONG rlogged;   // R4: every rotation decision (the 8-line log below runs out at boot)
+                if (rot != D3DKMDT_VPPR_IDENTITY && InterlockedIncrement(&rlogged) <= 400) {
+                    EgLog("disp: is supported: rotation / landscape source / verdict",
+                          ((ULONG64)rot << 32) | ((ULONG64)land << 16) | p->IsVidPnSupported);
+                }
+            }
         }
         st = ti->pfnAcquireNextPathInfo(ht, path, &next);
         ti->pfnReleasePathInfo(ht, path);
@@ -2096,9 +2647,26 @@ static NTSTATUS APIENTRY EgEnumVidPnCofuncModality(HANDLE hAdapter, const DXGKAR
                              p->EnumPivotType == D3DKMDT_EPT_ROTATION) &&
                             p->EnumPivot.VidPnSourceId == src && p->EnumPivot.VidPnTargetId == tgt;
         NTSTATUS s2;
+        // R1: a 90 / 270 path has a landscape source, identity / 180 a portrait one
+        D3DKMDT_VIDPN_PRESENT_PATH_ROTATION rot = path->ContentTransformation.Rotation;
+        BOOLEAN rotPinned = rot == D3DKMDT_VPPR_IDENTITY || rot == D3DKMDT_VPPR_ROTATE90 ||
+                            rot == D3DKMDT_VPPR_ROTATE180 || rot == D3DKMDT_VPPR_ROTATE270;
+        BOOLEAN srcLandscape = FALSE;
+        BOOLEAN srcPinned = EgSourcePinnedEx(vi, vidpn, src, &srcLandscape);
+        {
+            static volatile LONG rlogged;       // R4
+            if ((rot != D3DKMDT_VPPR_IDENTITY || p->EnumPivotType == D3DKMDT_EPT_ROTATION) &&
+                InterlockedIncrement(&rlogged) <= 400) {
+                EgLog("disp: cofunc: pivot / rotation / source pinned / landscape",
+                      ((ULONG64)p->EnumPivotType << 48) | ((ULONG64)(rot & 0xFFFF) << 32) |
+                      ((ULONG64)srcPinned << 16) | srcLandscape);
+            }
+        }
 
-        if (!srcPivot && !EgSourcePinned(vi, vidpn, src)) {
-            s2 = EgAssignSourceMode(vi, vidpn, src);
+        if (!srcPivot && !srcPinned) {
+            // R4: both sizes whatever the rotation (IsSupportedVidPn rejects a mismatched pinned pair).
+            UNREFERENCED_PARAMETER(rotPinned);
+            s2 = EgAssignSourceMode(vi, vidpn, src, 1u);   // R8: portrait only (panel shape)
             if (!NT_SUCCESS(s2)) {
                 EgLog("disp: cofunc: source mode set failed", (ULONG)s2);
             }
@@ -2121,7 +2689,16 @@ static NTSTATUS APIENTRY EgEnumVidPnCofuncModality(HANDLE hAdapter, const DXGKAR
             if (path->ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED) {
                 RtlZeroMemory(&upd.ContentTransformation.RotationSupport,
                               sizeof(upd.ContentTransformation.RotationSupport));
+                // R3: always all four.  R1/R2 offered only 0/180 with the portrait source pinned, and
+                // Settings derives its orientation list from exactly that (user saw only "portrait
+                // flipped").  Windows swaps the source mode itself for 90/270; IsSupportedVidPn still
+                // rejects a pinned portrait source with a pinned 90/270 rotation.
+                UNREFERENCED_PARAMETER(srcLandscape);
                 upd.ContentTransformation.RotationSupport.Identity = 1;
+                // R7: all four again; frames arrive pre-rotated by dwm, DispRotation stays identity
+                upd.ContentTransformation.RotationSupport.Rotate180 = 1;
+                upd.ContentTransformation.RotationSupport.Rotate90 = 1;
+                upd.ContentTransformation.RotationSupport.Rotate270 = 1;
                 upd.ContentTransformation.RotationSupport.Offset0 = 1;
                 change = TRUE;
             }
@@ -2219,6 +2796,16 @@ static NTSTATUS APIENTRY EgCommitVidPn(HANDLE hAdapter, const DXGKARG_COMMITVIDP
             st = STATUS_SUCCESS;
         }
     }
+    if (paths != 0) {
+        // R1: the committed rotation (CPU rotation into the framebuffer)
+        const D3DKMDT_VIDPN_PRESENT_PATH *path = NULL;
+        if (NT_SUCCESS(ti->pfnAcquireFirstPathInfo(ht, &path)) && path != NULL) {
+            D3DKMDT_VIDPN_PRESENT_PATH_ROTATION rot = path->ContentTransformation.Rotation;
+            InterlockedExchange(&a->DispRotation, (LONG)D3DKMDT_VPPR_IDENTITY);   // R6
+            EgLog("disp:   committed rotation", (ULONG)rot);
+            ti->pfnReleasePathInfo(ht, path);
+        }
+    }
     InterlockedExchange(&a->Committed, paths != 0 ? 1 : 0);
     EgLog("disp: commit vidpn, paths from source 0", paths);
     EgLog("disp:   affected source", p->AffectedVidPnSourceId);
@@ -2232,8 +2819,19 @@ static NTSTATUS APIENTRY EgUpdateActiveVidPnPresentPath(HANDLE hAdapter,
                                                         const DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH *p)
 {
     EG_TRACE("ddi UpdateActiveVidPnPresentPath");
-    UNREFERENCED_PARAMETER(hAdapter);
-    UNREFERENCED_PARAMETER(p);
+    EG_ADAPTER *a = (EG_ADAPTER *)hAdapter;
+    D3DKMDT_VIDPN_PRESENT_PATH_ROTATION rot = p->VidPnPresentPathInfo.ContentTransformation.Rotation;
+
+    // R1: a rotation change without a new commit (same source mode: identity <-> 180, 90 <-> 270)
+    if (p->VidPnPresentPathInfo.VidPnSourceId == 0 &&
+        (rot == D3DKMDT_VPPR_IDENTITY || rot == D3DKMDT_VPPR_ROTATE90 ||
+         rot == D3DKMDT_VPPR_ROTATE180 || rot == D3DKMDT_VPPR_ROTATE270)) {
+        InterlockedExchange(&a->DispRotation, (LONG)D3DKMDT_VPPR_IDENTITY);   // R6
+        if (a->Display) {
+            KeSetEvent(&a->DisplayWake, 0, FALSE);
+        }
+    }
+    EgLog("disp: update active path, rotation", (ULONG)rot);
     return STATUS_SUCCESS;
 }
 
@@ -2264,7 +2862,7 @@ static NTSTATUS APIENTRY EgRecommendMonitorModes(HANDLE hAdapter, const DXGKARG_
             st = STATUS_SUCCESS;
         }
     }
-    EgLog("disp: monitor mode 1600x2560@60 added", (ULONG)st);
+    EgLog("disp: monitor mode 1600x2560 added (Hz in high word)", ((ULONG64)EG_FB_HZ << 32) | (ULONG)st);
     return st;
 }
 
@@ -2382,6 +2980,7 @@ static NTSTATUS APIENTRY EgAddDevice(PDEVICE_OBJECT pdo, PVOID *ctx)
     if (a == NULL) {
         return STATUS_NO_MEMORY;
     }
+    g_AnyAdapter = a;
     a->Pdo = pdo;
     KeInitializeSpinLock(&a->QueueLock);
     if (g_Aperture == NULL) {               // W2b: 512 KB, zeroed, kept for the driver's life
@@ -2433,8 +3032,8 @@ static NTSTATUS APIENTRY EgStartDevice(PVOID ctx, PDXGK_START_INFO start, PDXGKR
     {
         // W2b6: dxgkrnl's SoftGPU flag (FDO extension +0xA84, from "SoftGPUAdapter"); 1 means
         // DxgkCbSynchronizeExecution will run our routine (see EgSync).
-        PUCHAR ext = *(PUCHAR *)((PUCHAR)a->Dxgk.DeviceHandle + 0x40);
-        EgLog("start: softgpu flag (ext+0xA84)", ext != NULL ? ext[0xA84] : 0xDEAD);
+        // G1: the FDO extension (+0xA84) is no longer read (22621 layout only).
+        EgLog("start: G1 build (no dxgkrnl private reads)", 1);
     }
     a->Started = TRUE;
     // D1b: display only when DisplayEnable = 1 and the framebuffer mapped.
@@ -2599,9 +3198,8 @@ static VOID APIENTRY EgResetDevice(PVOID ctx)
     UNREFERENCED_PARAMETER(ctx);
 }
 
-static VOID APIENTRY EgUnload(VOID)
+static VOID EgStopLogThread(VOID)
 {
-    EG_TRACE("ddi Unload");
     // W1f: the log thread must be gone before the image is unmapped (W1e bluescreen).
     InterlockedExchange(&g_LogStop, 1);
     KeSetEvent(&g_LogWake, 0, FALSE);
@@ -2610,6 +3208,68 @@ static VOID APIENTRY EgUnload(VOID)
         ObDereferenceObject(g_LogThreadObj);
         g_LogThreadObj = NULL;
     }
+}
+
+static VOID APIENTRY EgUnload(VOID)
+{
+    EG_TRACE("ddi Unload");
+    EgLog("ddi unload", 1);
+    EgStopLogThread();
+}
+
+static PDRIVER_UNLOAD g_DxgkDriverUnload;  // G4a: dxgkrnl's routine, called from ours
+
+static VOID EgDriverUnload(PDRIVER_OBJECT driver)
+{
+    EgLog("driver unload", 1);
+    EgLogFlushNow();
+    if (g_DxgkDriverUnload != NULL) {
+        g_DxgkDriverUnload(driver);         // calls DxgkDdiUnload when an adapter existed
+    }
+    if (g_AnyAdapter != NULL) {             // G4b: threads/timer of an adapter never stopped/removed
+        EgDisplayStop((EG_ADAPTER *)g_AnyAdapter);
+        EgStopWorker((EG_ADAPTER *)g_AnyAdapter);
+        EgLog("driver unload: adapter threads stopped", 1);
+    }
+    EgBootStop();                           // B1: bring-up / DDR threads (they log through EgLog)
+    EgLog("driver unload done", 1);
+    EgStopLogThread();                     // no-op if EgUnload already did it (then the file lacks the last lines)
+}
+
+// G4b: count elishrgpu loads in this boot in a volatile subkey of the service key.
+static VOID EgCountLoad(PUNICODE_STRING registry)
+{
+    WCHAR buf[300];
+    UNICODE_STRING path, name = RTL_CONSTANT_STRING(L"Loads");
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key;
+    ULONG disp, n = 0, got;
+    UCHAR info[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    NTSTATUS st;
+
+    g_LoadNo = 1;
+    if (registry == NULL || registry->Buffer == NULL || registry->Length + 32u * sizeof(WCHAR) > sizeof(buf)) {
+        return;
+    }
+    RtlInitEmptyUnicodeString(&path, buf, sizeof(buf));
+    RtlCopyUnicodeString(&path, registry);
+    if (!NT_SUCCESS(RtlAppendUnicodeToString(&path, L"\\BootVolatile"))) {
+        return;
+    }
+    InitializeObjectAttributes(&oa, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    st = ZwCreateKey(&key, KEY_QUERY_VALUE | KEY_SET_VALUE, &oa, 0, NULL, REG_OPTION_VOLATILE, &disp);
+    if (!NT_SUCCESS(st)) {
+        EgLog("load count: key status", (ULONG)st);
+        return;
+    }
+    if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation, info, sizeof(info), &got)) &&
+        ((PKEY_VALUE_PARTIAL_INFORMATION)info)->Type == REG_DWORD) {
+        n = *(ULONG *)((PKEY_VALUE_PARTIAL_INFORMATION)info)->Data;
+    }
+    n++;
+    ZwSetValueKey(key, &name, 0, REG_DWORD, &n, sizeof(n));
+    ZwClose(key);
+    g_LoadNo = n;
 }
 
 static NTSTATUS APIENTRY EgQueryInterface(PVOID ctx, PQUERY_INTERFACE qi)
@@ -3048,7 +3708,7 @@ static NTSTATUS APIENTRY EgCreateAllocation(HANDLE hAdapter, DXGKARG_CREATEALLOC
         }
         al->NoCopy = FALSE;
         // D1b-4a: elishumd's runtime primaries (DWM flip chain), see elish_abi.h.
-        if (info->PrivateDriverDataSize >= sizeof(struct elish_primary_info) &&
+        if (info->PrivateDriverDataSize >= (UINT)FIELD_OFFSET(struct elish_primary_info, rotation) &&
             ((const struct elish_primary_info *)info->pPrivateDriverData)->magic == ELISH_PRIMARY_MAGIC) {
             const struct elish_primary_info *pi = (const struct elish_primary_info *)info->pPrivateDriverData;
             al->StdType = 0;
@@ -3057,6 +3717,8 @@ static NTSTATUS APIENTRY EgCreateAllocation(HANDLE hAdapter, DXGKARG_CREATEALLOC
             al->Pitch = pi->pitch;
             al->Format = pi->format;
             al->NoCopy = (pi->flags & 1u) ? TRUE : FALSE;
+            al->Rotation = (info->PrivateDriverDataSize >= sizeof(struct elish_primary_info) && pi->version >= 2 &&
+                            pi->rotation >= 1 && pi->rotation <= 4) ? pi->rotation : (ULONG)D3DDDI_ROTATION_IDENTITY;
             {
                 static volatile LONG plogged;
                 if (InterlockedIncrement(&plogged) <= 8) {
@@ -3124,7 +3786,15 @@ static NTSTATUS APIENTRY EgDescribeAllocation(HANDLE hAdapter, DXGKARG_DESCRIBEA
         a->RefreshRate.Denominator = 1;
         a->PrivateDriverFormatAttribute = 0;
         a->Flags.Value = 0;
-        a->Rotation = D3DDDI_ROTATION_IDENTITY;
+        // R9: the rotation of the mode the primary was made for (R5: IDENTITY for a rotated mode's primary
+        // made dwm recreate it every ~80 ms; R8: refusing NONPREROTATED made Windows revert the mode)
+        a->Rotation = (D3DDDI_ROTATION)((al->Rotation >= 1 && al->Rotation <= 4) ? al->Rotation : D3DDDI_ROTATION_IDENTITY);
+        if (al->Rotation > 1 || InterlockedIncrement(&dlogged) <= 8) {
+            static volatile LONG rl;
+            if (al->Rotation > 1 && InterlockedIncrement(&rl) <= 40) {
+                EgLog("disp: describe allocation, rotation", al->Rotation);
+            }
+        }
         if (InterlockedIncrement(&dlogged) <= 8) {
             EgLog("disp: describe allocation, width x height", ((ULONG64)al->Width << 32) | al->Height);
             EgLog("disp:   format / nocopy", ((ULONG64)a->Format << 32) | al->NoCopy);
@@ -3759,11 +4429,18 @@ static NTSTATUS APIENTRY EgEscape(HANDLE hAdapter, const DXGKARG_ESCAPE *a)
         const struct elish_escape_present *p = (const struct elish_escape_present *)a->pPrivateDriverData;
         EG_ADAPTER *ad = (EG_ADAPTER *)hAdapter;
         static volatile LONG plogged;
-        ULONG w = p->width < EG_FB_W ? p->width : EG_FB_W;
-        ULONG h = p->height < EG_FB_H ? p->height : EG_FB_H;
+        const ULONG rot = (ad != NULL) ? EgRotFor(ad, p->width) : (ULONG)D3DKMDT_VPPR_IDENTITY;   // R1
+        const ULONG ws = EgRotSwaps(rot) ? EG_FB_H : EG_FB_W;
+        const ULONG hs = EgRotSwaps(rot) ? EG_FB_W : EG_FB_H;
+        ULONG w = p->width < ws ? p->width : ws;
+        ULONG h = p->height < hs ? p->height : hs;
         ULONG y, x;
         NTSTATUS st = STATUS_SUCCESS;
+        static volatile LONG lastRot = D3DKMDT_VPPR_IDENTITY;
         BOOLEAN talk = InterlockedIncrement(&plogged) <= 6;
+        if (InterlockedExchange(&lastRot, (LONG)rot) != (LONG)rot) {
+            talk = TRUE;                    // R1: log the first frame after every rotation change
+        }
 
         if (ad == NULL || !ad->Display || ad->Fb == NULL || ad->SystemDisplay != 0 || w == 0 || h == 0 ||
             p->pitch < w * 4u || p->pixels == 0 || KeGetCurrentIrql() != PASSIVE_LEVEL) {
@@ -3783,7 +4460,10 @@ static NTSTATUS APIENTRY EgEscape(HANDLE hAdapter, const DXGKARG_ESCAPE *a)
             const UCHAR *src = (const UCHAR *)(ULONG_PTR)p->pixels;
             ProbeForRead((PVOID)(src + (SIZE_T)y0 * p->pitch),
                          (SIZE_T)p->pitch * (h - 1 - y0) + (SIZE_T)w * 4u, 1);
-            for (y = y0; y < h && ad->SystemDisplay == 0; y++) {
+            if (rot != D3DKMDT_VPPR_IDENTITY) {
+                EgRotCopy(ad, rot, src + (SIZE_T)y0 * p->pitch, p->pitch, 0, y0, w, h - y0, (p->flags & 1u) != 0);
+            }
+            for (y = y0; y < h && ad->SystemDisplay == 0 && rot == D3DKMDT_VPPR_IDENTITY; y++) {
                 PUCHAR dst = (PUCHAR)ad->Fb + (SIZE_T)y * EG_FB_PITCH;
                 const UCHAR *row = src + (SIZE_T)y * p->pitch;
                 if (p->flags & 1u) {
@@ -3803,6 +4483,7 @@ static NTSTATUS APIENTRY EgEscape(HANDLE hAdapter, const DXGKARG_ESCAPE *a)
         if (talk) {
             EgLog("disp: escape present, width x height", ((ULONG64)p->width << 32) | p->height);
             EgLog("disp:   pitch / flags", ((ULONG64)p->pitch << 32) | p->flags);
+            EgLog("disp:   rotation used", rot);
             EgLog("disp:   status", (ULONG)st);
             EgLogFlushNow();
         }
@@ -3903,6 +4584,20 @@ static NTSTATUS APIENTRY EgEscape(HANDLE hAdapter, const DXGKARG_ESCAPE *a)
         struct elish_escape_scanpos *q = (struct elish_escape_scanpos *)a->pPrivateDriverData;
         EG_ADAPTER *ad = (EG_ADAPTER *)hAdapter;
         return EgScanPos(ad, q);
+    }
+
+    // R2: the committed path rotation, for elishumd's rotated GPU presents (see elish_abi.h).
+    if (a->pPrivateDriverData != NULL && a->PrivateDriverDataSize >= sizeof(struct elish_escape_rot) &&
+        ((const struct elish_escape_rot *)a->pPrivateDriverData)->magic == ELISH_ESCAPE_ROT_MAGIC) {
+        struct elish_escape_rot *q = (struct elish_escape_rot *)a->pPrivateDriverData;
+        EG_ADAPTER *ad = (EG_ADAPTER *)hAdapter;
+        if (ad == NULL) {
+            return STATUS_NOT_SUPPORTED;
+        }
+        q->version = 1;
+        q->rotation = EgRot(ad);
+        q->reserved = 0;
+        return STATUS_SUCCESS;
     }
 
     // D1b-5: is the framebuffer mapped for the GPU (ELISH_FB_GPU_VA)?  In/out.
@@ -4050,9 +4745,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
 
     KeInitializeEvent(&g_LogLock, SynchronizationEvent, TRUE);
     KeInitializeEvent(&g_LogWake, SynchronizationEvent, FALSE);
-    EgLog("elishgpu driver entry, build", 0x0406);   // D1b-6z9: batch completion stall-polled up to 12 ms (was 1 ms, then timer-tick sleeps); 0x0405 D1b-6m: RedirectedFlip presents accepted (empty DMA); 0x0404 D1b-6f: cross-adapter GDI surfaces get 128 B pitch / 4-row height; 0x0403 D1b-6c: UCHE + CCU invalidate before every submission; 0x0402 D1b-6b: double buffering (EFLP, 32 MiB GPU window); 0x0401 D1b-6a: scan position escape (INTF_1), D1b-5c cache flags removed; 0x0400 D1b-4a: runtime primaries (elish_primary_info), DescribeAllocation, flips skip the escape-fed primary; 0x0313:   // D1b-3e: escape present (UMD frame -> fb); 0x0312: Present Blt into the framebuffer (0x0311: + present/source-address allocation logs (0x0310: display behind DisplayEnable, D1a probe compiled out)
+    EgLog("elishgpu driver entry, build", 0x0416);   // 0x0416 K1: 120 Hz mode + vsync (Parameters\RefreshHz 60/120, default 120), vsync on a high-resolution timer; 0x0415 B1: GPU bring-up + DDR vote from the KMD (gpu_boot.c) when the PEP says it is decoupled (SelfBringup 0/1/2); 0x0414 G4b: log every 100 ms for 3 min, reload in one boot logs to -r/-rb files (volatile load counter), DriverUnload stops adapter threads; 0x0413 G4a: DriverUnload wrapped (log thread always stopped, also after a failed DxgkInitialize), log written at DriverEntry; G4: GPU load (batch wall permille per 200 ms) to the PEP's DDR vote via \Callback\ElishGpuLoad, perf window 30 s; 0x0411 G3: GPU perf counters (clock, busy, memory busy) + dxgkrnl in-flight logged per 10 s window, preempt logs capped at 16; 0x0410 G2: batch waits on a high-resolution timer after 300 us (was 12 ms stall-poll); 0x040F R9: DescribeAllocation returns the primary's mode rotation (elish_primary_info v2); 0x040E R8: source mode always the panel shape, any rotation accepted with it; 0x040D R7: rotations offered again, no rotation in the driver (dwm pre-rotates); 0x040C R6: rotation off (identity only, 90/180/270 rejected), log ring kept; 0x040B R5: log ring after 1280 entries, IsSupportedVidPn accepts mismatched rotation/source; 0x040A R4: source mode set always portrait + landscape, rotation logs; 0x0409 R3: rotation support always 0/90/180/270; 0x0408 R2: escape EROT (rotation for elishumd's GPU rotation); 0x0407 R1: rotated paths (landscape), CPU rotation into the framebuffer; 0x0406 D1b-6z9: batch completion stall-polled up to 12 ms (was 1 ms, then timer-tick sleeps); 0x0405 D1b-6m: RedirectedFlip presents accepted (empty DMA); 0x0404 D1b-6f: cross-adapter GDI surfaces get 128 B pitch / 4-row height; 0x0403 D1b-6c: UCHE + CCU invalidate before every submission; 0x0402 D1b-6b: double buffering (EFLP, 32 MiB GPU window); 0x0401 D1b-6a: scan position escape (INTF_1), D1b-5c cache flags removed; 0x0400 D1b-4a: runtime primaries (elish_primary_info), DescribeAllocation, flips skip the escape-fed primary; 0x0313:   // D1b-3e: escape present (UMD frame -> fb); 0x0312: Present Blt into the framebuffer (0x0311: + present/source-address allocation logs (0x0310: display behind DisplayEnable, D1a probe compiled out)
     KeInitializeSpinLock(&g_SyncFallbackLock);
-    g_DisplayEnable = EgReadDisplayEnable(registry);  // D1b: 1 = take the screen (default off)
+    EgCountLoad(registry);                  // G4b: before the first file write (picks the file names)
+    EgLog("load number in this boot", g_LoadNo);
+    g_DisplayEnable = EgReadDisplayEnable(registry);
+    g_FbHz = EgReadRefreshHz(registry);          // K1  // D1b: 1 = take the screen (default off)
     InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
     if (NT_SUCCESS(PsCreateSystemThread(&g_LogThread, THREAD_ALL_ACCESS, &oa, NULL, NULL,
                                         EgLogThread, NULL))) {
@@ -4141,5 +4839,21 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
 
     status = DxgkInitialize(driver, registry, &init);
     EgLog("DxgkInitialize status", (ULONG)status);
+    if (!NT_SUCCESS(status)) {
+        // G4a: the image is unmapped right after a failed DriverEntry - the log thread must go first.
+        EgStopLogThread();
+        return status;
+    }
+    // G4a (lgsu6 bluescreen 0xCE in elishgpu.sys): the driver can be unloaded without
+    // DxgkDdiUnload ever running (device failed before AddDevice), leaving the log thread in the
+    // unloaded image.  Wrap dxgkrnl's DriverUnload so the thread is always stopped, and write the
+    // log once now so a boot that dies early still leaves a file.
+    g_DxgkDriverUnload = driver->DriverUnload;
+    driver->DriverUnload = EgDriverUnload;
+    EgLog("driver unload wrapped", g_DxgkDriverUnload != NULL);
+    // B1: the GPU bring-up (CX power, GMU, HFI, GX, CP, zap) and the DDR vote now start here, in
+    // their own thread, when the PEP of this boot no longer does them (gpu_boot.c).
+    EgBootStart(registry, g_LoadNo, EgLog);
+    EgLogFlushNow();
     return status;
 }
