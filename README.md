@@ -1,5 +1,7 @@
 # 小米平板 5 Pro（elish，SM8250）Windows 11 ARM64 移植
 
+中文 | [English](README.en.md)
+
 这个仓库收录移植过程中**我们自己写的源码**：UEFI 上的改动、电源驱动（PEP）、Adreno 650 显卡驱动（内核态加用户态）、触控、蓝牙和亮度驱动，以及刷机、安装和调试脚本。还附带整个系统的问题清单。
 
 > 用法：安卓照常开机；电脑用 `fastboot boot` 临时启动 UEFI，再进 Windows。**全程不刷 boot 等分区。**
@@ -29,22 +31,57 @@
 
 打包用的驱动二进制、固件和 lgs3137 的仓库**不在这里**：打包时把 `elish-post.ps1` 放进他仓库的 `Install\`，并在 `install-all.ps1` 末尾调用它。
 
-## 各部分现状（2026-12-06）
+## 各部分现状（2026-12-13）
+
+现在作者平板上的组合是：**Windows 11 Pro 26300.9457 + [lgs3137/windows_oem_xiaomi_elish](https://github.com/lgs3137/windows_oem_xiaomi_elish) 的 UEFI 和驱动仓库 + 我们的 GPU 栈**。这套组合下 Wi-Fi、蓝牙、音频、传感器等都工作正常。
+
+### 硬件适配（引自 lgs3137 的仓库）
+
+下表引自 lgs3137 仓库的 README（提交 f3f69b6）。这些驱动、固件和源码都在**他的仓库**里，不在本仓库。只有最后两行 GPU 改成了我们这次的结果。
+
+| 硬件模块 | 状态 | 驱动 / 组件 | 方案 |
+|---|---|---|---|
+| 平台电源管理（PEP） | ✅ | `01_elish-pep`（`ACPI\QCOM2519`） | QualcommPEP SM8250 预编译包 |
+| 蓝牙 | ✅ | `02_elish-pwr` + `htbtfw20.tlv` | 接管 QUP0 SE6 GENI UART，挂载 `BthMini` 总线 |
+| Wi-Fi（5 GHz / 2.4 GHz） | ✅ | `02_elish-pwr` + `03_WLAN_QCA6390` | 配置供电和 PCIe0 SMMU；内置专属 `bdwlan.elf` |
+| 双电芯电量计与快充 | ✅ | `04_elish-batt` | SPMI 读取 PM8150B；15–18 W SMB5 PPS 快充和温控降流 |
+| 背光与电源键锁屏 | ✅ | `05_elish-backlight` | QUP I2C 控制 KTZ8866；电源键息屏和 `Win+L` 锁屏 |
+| 触控（250 Hz） | ✅ | `06_elish-touch` | QUP0 SE4 GENI SPI 读取 NT36523，上报 HID，带看门狗 |
+| 官方磁吸键盘 | ✅ | `07_elish-keyboard` | LPASS LPI GPIO 9 上拉，持续轮询加 KeepAlive 握手 |
+| 8 扬声器与内置麦克风 | ✅ | `08_elish-audio` | ADSP PAS 启动 + MI2S2 + 8× CS35L41 + WCD9380 |
+| 加速度 / 陀螺仪 / 磁力计 / 光感 | ✅ | `09_elish-sensors` | SLPI PAS + FastRPC + QMI SSC，接入 Windows HID Sensor |
+| 北斗 / GPS | ✅ | `10_elish-gps` | QUP0 SE5 GENI UART → `COMx`（默认关闭） |
+| USB-C 自动 5V OTG 供电 | ✅ | `11_elish-otg` | 轮询 PM8150B Type-C 状态，自动控制 OTG |
+| 闪光灯 / 手电筒 | ✅ | `12_elish-torch` | SPMI 控制 PM8150L Flash LED |
+| USB 外设与网络共享 | ✅ | `13_elish-usb-inbox` | 系统自带 INF 绑定 Hub、U 盘、HID、RNDIS / NCM |
+| 设备管理器无感叹号 | ✅ | `14_elish-null` | 空驱动匹配 45 个未使用的 ACPI ID |
+| PM8150 硬件 RTC 校时 | ✅ | `15_elish-rtc` | 开机读取 PM8150 RTC，自动校准时间 |
+| Adreno 650 上电验证 | ✅ | `16_elish-gpu` | 独立上电、GMU 时钟、SMMU 和 zap 鉴权验证 |
+| **Adreno 650 WDDM 2.0（显示 + 渲染）** | ✅ **本仓库** | `17_elish-rgpu`（`gpu-kmd/`、`gpu-mesa/`） | lgs3137 的表里这一项还是「调试中，待修复 UMD 栈溢出」。我们修好了栈溢出，现在 GPU 接管显示（120 Hz），DWM 用 GPU 渲染。详见上一节 |
+| 侧边指纹（Goodix GF3626） | ⏸ 暂缓 | — | 依赖 TrustZone QSEECom 和闭源 TA，还需要 Windows Hello 适配器 |
+| 前后摄像头 | ❌ | — | Windows ARM64 上缺 SM8250 CamSS / ISP 驱动框架 |
+
+各模块的已知限制和注意事项，见 lgs3137 仓库的 [Platform/Drivers/README.md](https://github.com/lgs3137/windows_oem_xiaomi_elish/blob/main/Platform/Drivers/README.md)。
+
+### 本仓库负责的部分
 
 | 部分 | 状态 | 源码 |
 |---|---|---|
-| 启动 | ✅ 电脑用 `fastboot boot` 临时启动 UEFI（基于 Renegade edk2-msm），再执行 `getvar boot-esp` 进 Windows | `uefi/` |
-| Windows | ✅ Windows 11 Pro 22H2（22621），装在从 userdata 切出来的 esp / win 分区上，和安卓双系统 | `tools/dualboot/` |
-| 一键安装包 | ✅ 在作者的 8 GB 平板上完整装过一次。6 / 12 / 16 GB 的 UEFI 是推算出来的，没验证过 | `tools/dualboot/oneclick`、`gptsplit` |
-| 触控 | ✅ 可用（NT36523 SPI，带看门狗自动恢复） | `touch/` |
-| 蓝牙 | ✅ 可用（QCA6390 UART HCI，带 IBS 处理和固件下载） | `bluetooth/` |
-| Wi-Fi | ⚠️ 能连网（QCA6390 PCIe，用微软签名的 ARM64 驱动），但 2.4 GHz 偏弱，部分网络搜不到 | `uefi/`（PCIe 初始化）、`tools/dualboot/wifi` |
-| 屏幕亮度 | ✅ 可调（KTZ8866 背光芯片，走 I2C），需要带 BKL0 设备的 UEFI | `backlight/` |
-| 电源管理（PEP） | ✅ 自己写的 SM8250 PEP，替换了高通的 qcpep；负责 GPU 上电和 GMU 启动 | `pep/` |
-| GPU | ✅ 桌面（DWM）跑在 Adreno 650 上，任务管理器能看到 GPU；x64 程序的 D3D10 / D3D11 自动走 GPU | `gpu-kmd/`、`gpu-mesa/`、`gpu-flash-package/` |
-| USB（Type-C） | ❌ 不可用：控制器一启动整条总线就挂死，已暂停 | — |
-| 声音 | ❌ 没做（需要整套 ADSP 音频栈） | — |
-| 摄像头 | ❌ 没做 | — |
+| GPU 显示 | ✅ 我们的 KMD 接管屏幕，120 Hz，BasicDisplay 关闭。有画面变化时 DWM 能跑到 100–120 fps | `gpu-kmd/`、`gpu-mesa/` |
+| GPU 渲染 | ✅ DWM 和 x64 / ARM64 程序的 D3D10 / D3D11 都走 Adreno 650。Vulkan（turnip）可用；D3D12 用应用目录里的 vkd3d-proton。任务管理器能看到 GPU | `gpu-kmd/`、`gpu-mesa/` |
+| CPU / 内存频率 | ✅ elishclk 把 CPU 拉到最高档（prime 3187 MHz），DDR 投最高档。lgs3137 的 UEFI 默认把大核留在最低频，所以要用 GPU 显示必须装这一项 | `elish-clk/` |
+| 一键刷机 | ✅ `flashpack-26300`：在电脑端运行，需要安卓已 root，平板会切成 U 盘模式。作者平板上分段验证过，「只检查不写入」也跑通了；完整的一次性流程还没在其他平板上跑过 | `flashpack-26300/` |
+| 启动 | ✅ 电脑用 `fastboot boot` 临时启动 UEFI，不刷任何启动分区。Windows 重启后平板会回到安卓，要再 `fastboot boot` 一次 | `flashpack-26300/boot.ps1` |
+| 屏幕方向 | ⚠️ 「设置」里没有横屏选项，只能用 `rot/` 临时切换，重启后恢复竖屏 | `flashpack-26300/rot/` |
+
+### 更早的方案（22621 + 我们自己的 UEFI）
+
+2026-12-12 之前，作者用的是 Windows 11 22621，加上我们自己的一整套：
+- 基于 Renegade edk2-msm 的 UEFI（`uefi/`）；
+- 自写 SM8250 PEP（`pep/`）；
+- 触控（`touch/`）、蓝牙（`elishbt`，`bluetooth/`）和亮度（`elishbl`，`backlight/`）驱动。
+
+这些源码继续保留在本仓库。当时的问题和结论见 [BUGS.md](BUGS.md)。
 
 ## GPU 软件栈
 
