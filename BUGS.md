@@ -22,9 +22,10 @@
 5. **KMD 读取 dxgkrnl 私有结构的风险**
    - 去掉了 isr-sync / start 日志中对 FDO 私有偏移的读取。
    - 固件路径改成 `System32\drivers\elish-gpu\`。
+6. **横屏**：驱动报告 0/90/180/270，用 `flashpack-26300/rot/` 里的工具（ChangeDisplaySettingsEx）切换，实机确认横屏正常。
 
 还没解决：
-1. 「设置 → 显示方向」里没有横屏选项。驱动已经报了 0/90/180/270，开机时也用 270° 提交过。目前用 `flashpack-26300/rot/` 里的 ChangeDisplaySettingsEx 临时切换（不保存，重启后恢复竖屏）。
+1. 「设置 → 显示方向」里仍然没有方向选项，只能用 rot 工具切换；切换不保存，重启后回到竖屏。
 2. DDR 投票开机约 3 分钟后从 2 档掉回 1 档，注册表没有变化，原因还在查。
 3. 平板上的 Windows 重启后会回到安卓，每次都要在电脑上 `fastboot boot` 一次 UEFI。
 

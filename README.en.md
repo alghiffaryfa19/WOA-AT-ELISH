@@ -84,7 +84,7 @@ For known limitations and notes on each module, see [Platform/Drivers/README.md]
 | CPU / memory clocks | ✅ elishclk raises the CPU to the top level (prime 3187 MHz) and votes DDR to the highest level. lgs3137's UEFI leaves the big cores at their minimum clocks, so this is required for the GPU display | `elish-clk/` |
 | One-click flashing | ✅ `flashpack-26300` runs on the PC, needs a rooted Android, and switches the tablet to USB mass storage. Verified step by step on the author's tablet, and the dry run ("check only") passes; the full one-shot flow has not been run on another tablet yet | `flashpack-26300/` |
 | Boot | ✅ The PC starts the UEFI temporarily with `fastboot boot`; no boot partition is flashed. After Windows restarts the tablet returns to Android, and needs another `fastboot boot` | `flashpack-26300/boot.ps1` |
-| Screen orientation | ⚠️ Settings shows no landscape option. Use `rot/` to switch temporarily; it reverts to portrait after a reboot | `flashpack-26300/rot/` |
+| Screen orientation | ✅ Landscape works (confirmed on the device). Settings has no orientation option, so switch with the tools in `C:\elish\rot\` (landscape / landscape flipped / portrait). The switch is not saved and reverts to portrait after a reboot | `flashpack-26300/rot/` |
 
 ### Earlier setup (22621 + our own UEFI)
 

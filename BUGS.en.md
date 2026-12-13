@@ -22,9 +22,10 @@ Fixed:
 5. **Risk from the KMD reading private dxgkrnl structures**
    - Removed the reads of private FDO offsets in the isr-sync / start logs.
    - The firmware path is now `System32\drivers\elish-gpu\`.
+6. **Landscape**: the driver reports 0/90/180/270, and the tools in `flashpack-26300/rot/` (ChangeDisplaySettingsEx) switch orientation. Landscape is confirmed working on the device.
 
 Open:
-1. Settings → Display orientation has no landscape option. The driver reports 0/90/180/270, and a 270° commit at boot has been tried. For now `flashpack-26300/rot/` switches it temporarily with ChangeDisplaySettingsEx; the change is not saved and reverts to portrait after a reboot.
+1. Settings → Display orientation still has no orientation option, so the rot tools are the only way to switch. The switch is not saved and reverts to portrait after a reboot.
 2. About 3 minutes after boot, the DDR vote drops from level 2 back to level 1 although the registry is unchanged. Still under investigation.
 3. When Windows on the tablet restarts, the tablet returns to Android, so the UEFI must be started again from the PC with `fastboot boot` every time.
 
