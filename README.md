@@ -146,5 +146,6 @@
 
 ## 许可
 
-- 来自上游的文件保留各自原来的许可：Mesa 和触控驱动是 MIT，edk2-msm 是 BSD-2-Clause。
-- 其余文件还没有指定许可。
+- 本仓库的原创部分（GPU KMD、Mesa 改动、elishclk、PEP、脚本、文档等）采用 [MIT 许可](LICENSE)。欢迎移植和修改，请保留版权声明。
+- 来自上游的文件保留各自原来的许可：Mesa 和触控驱动是 MIT，edk2 / edk2-msm 是 BSD-2-Clause-Patent。
+- GPU 固件和高通、小米、微软的驱动不在仓库里，也不在许可范围内。

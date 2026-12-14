@@ -158,5 +158,6 @@ This port uses or draws on the work of these projects and authors:
 
 ## License
 
-- Files from upstream projects keep their original licenses: Mesa and the touch driver are MIT, edk2-msm is BSD-2-Clause.
-- No license has been chosen yet for the other files.
+- The original work in this repository (GPU KMD, Mesa changes, elishclk, PEP, scripts, docs) is under the [MIT License](LICENSE). Ports and modifications are welcome; keep the copyright notice.
+- Files from upstream projects keep their original licenses: Mesa and the touch driver are MIT, edk2 / edk2-msm is BSD-2-Clause-Patent.
+- GPU firmware and Qualcomm / Xiaomi / Microsoft drivers are not in this repository and are not covered by the license.
