@@ -146,6 +146,6 @@
 
 ## 许可
 
-- 本仓库的原创部分（GPU KMD、Mesa 改动、elishclk、PEP、脚本、文档等）采用 [MIT 许可](LICENSE)。欢迎移植和修改，请保留版权声明。
-- 来自上游的文件保留各自原来的许可：Mesa 和触控驱动是 MIT，edk2 / edk2-msm 是 BSD-2-Clause-Patent。
+- 本仓库的原创部分（GPU KMD、elishclk、PEP、UEFI 里我们写的驱动、脚本、文档等）采用 [GPL-3.0-or-later](LICENSE)，版权所有 © 2026 sjkxciuciu。欢迎移植和修改；发布修改版或二进制时，必须同样以 GPL 开源并保留版权声明。
+- 来自上游的文件保留各自原来的许可：Mesa 和触控驱动是 MIT，edk2 / edk2-msm 是 BSD-2-Clause-Patent。我们对 Mesa 源码树里文件的改动沿用 Mesa 的 MIT 许可，方便合回上游。
 - GPU 固件和高通、小米、微软的驱动不在仓库里，也不在许可范围内。
